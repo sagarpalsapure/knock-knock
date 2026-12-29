@@ -115,3 +115,16 @@ export async function deliverToAgent(target: DeliveryTarget, text: string, subje
 function mail(to: string, subject: string, body: string) {
   return run(['orchestration', 'send', '--to', to, '--type', 'dispatch', '--subject', subject.slice(0, 120), '--body', body])
 }
+
+/** This laptop's Orca worktrees (not archived). */
+export async function listWorktrees(): Promise<{ path: string; name: string; branch: string }[]> {
+  const result = await run(['worktree', 'list'])
+  const list = Array.isArray(result.worktrees) ? (result.worktrees as Record<string, unknown>[]) : []
+  return list
+    .filter((w) => (w.hostId === 'local' || w.hostId == null) && !w.isArchived && typeof w.path === 'string' && !w.isBare)
+    .map((w) => ({
+      path: String(w.path),
+      name: String(w.displayName ?? '') || String(w.path).split('/').pop() || 'worktree',
+      branch: String(w.branch ?? '').replace(/^refs\/heads\//, '')
+    }))
+}

@@ -2,6 +2,7 @@
 // fresh host; `chats` answers with sample data, for screenshots of the layout.
 import { defineCheck } from 'orca/testing'
 
+const extra = { status: { text: '', focus: false, until: null, shareAgents: false, shareEdits: false }, collisions: [], digest: null, rooms: [] }
 const now = Date.now()
 const me = { id: 'me', name: 'Sagar (MBP)', ips: ['10.0.0.12'], port: 47820, error: null, notice: null }
 const asha: LanLink = {
@@ -12,8 +13,17 @@ const asha: LanLink = {
   unread: 1,
   online: true,
   code: '405 006',
-  encrypted: true,
-  last: { text: 'pushed the migration, can you check?', at: now - 120000, from: 'them' }
+  encrypted: true, pv: 4, queued: 0,
+  last: { text: 'pushed the migration, can you check?', at: now - 120000, from: 'them' },
+  presence: {
+    text: 'On the refunds release',
+    focus: false,
+    at: now,
+    agents: [
+      { title: 'Refund endpoint', state: 'working', repo: 'shop' },
+      { title: 'Flaky checkout test', state: 'done', repo: 'shop' }
+    ]
+  }
 }
 const ravi: LanLink = {
   peerId: 'ravi',
@@ -23,14 +33,40 @@ const ravi: LanLink = {
   unread: 0,
   online: false,
   code: '118 942',
-  encrypted: false,
-  last: { text: 'thanks!', at: now - 3600000, from: 'me' }
+  encrypted: false, pv: 4, queued: 0,
+  last: { text: 'thanks!', at: now - 3600000, from: 'me' },
+  presence: { text: 'Design review', focus: true, until: now + 2700000, at: now }
 }
 const peers: LanPeer[] = [
   { id: 'asha', name: 'Asha (air)', host: 'air', ip: '10.0.0.21', port: 47820, lastSeen: now, online: true },
   { id: 'neha', name: 'Neha (pro)', host: 'pro', ip: '10.0.0.30', port: 47820, lastSeen: now, online: true, v: 3 }
 ]
-const state: LanState = { me, peers, links: [asha, ravi] }
+const state: LanState = {
+  ...extra,
+  me,
+  peers,
+  links: [asha, ravi],
+  digest: {
+    at: now,
+    lines: ['📨 1 handoff waiting for you: "Add the refund endpoint" from Asha (air)', '🔧 In progress for you: "Migrate refunds table" (Ravi (mini))', 'Last 24 hours: 3 handoffs sent, 2 received, 1 file shared']
+  },
+  collisions: [{ peerId: 'asha', name: 'Asha (air)', repo: 'shop', files: ['src/payments/refund.ts'] }],
+  rooms: [
+    {
+      id: 'r-0000aaaa',
+      name: 'Payments squad',
+      hub: 'me',
+      hubName: 'Sagar (MBP)',
+      members: [
+        { peerId: 'asha', name: 'Asha (air)' },
+        { peerId: 'ravi', name: 'Ravi (mini)' }
+      ],
+      messages: [{ id: 'rm1', author: 'Ravi (mini)', mine: false, text: 'standup moved to 11', at: now - 900000 }],
+      unread: 1,
+      createdAt: now - 86400000
+    }
+  ]
+}
 const threads: HandoffThread[] = [
   {
     id: 'kk-11112222',
@@ -69,13 +105,30 @@ const threads: HandoffThread[] = [
     messages: [
       { id: 'q1', from: 'me', at: now - 7200000, body: 'Which Postgres version runs on staging? Need it for the migration.' },
       { id: 'q2', from: 'them', at: now - 1800000, body: 'Staging is on **16.2**, prod on 15.6.', delivered: true }
-    ]
+    ],
+    reactions: { '🙏': ['me'] }
+  },
+  {
+    id: 'kk-55556666',
+    peerId: 'ravi',
+    peerName: 'Ravi (mini)',
+    direction: 'out',
+    kind: 'task',
+    title: 'Migrate refunds table',
+    createdAt: now - 9000000,
+    updatedAt: now - 600000,
+    status: 'sent',
+    remote: 'delivered',
+    origin: null,
+    progress: 'doing',
+    progressNote: 'backfill running',
+    messages: [{ id: 'r1', from: 'me', at: now - 9000000, body: 'Add `refund_reason` and backfill.' }]
   }
 ]
 const handoffState: HandoffState = { threads, prefs: {}, settings: { autoReplies: true, autoFollowups: true }, agentTools: { port: 47822, error: null } }
 const chat: ChatMessage[] = [
-  { id: 'c1', from: 'me', text: 'morning! are you on the refunds work today?', at: now - 9000000 },
-  { id: 'c2', from: 'them', text: 'yes, handing you the endpoint, spec attached', at: now - 70000 },
+  { id: 'c1', from: 'me', text: 'morning! are you on the refunds work today?', at: now - 9000000, status: 'read', reactions: { '👍': ['them'] } },
+  { id: 'c2', from: 'them', text: 'yes, handing you the endpoint, spec attached', at: now - 70000, replyTo: { id: 'c1', text: 'morning! are you on the refunds work today?', from: 'me' } },
   { id: 'c3', from: 'them', text: 'const key = req.header("Idempotency-Key")\nif (!key) throw new BadRequest()', at: now - 65000, code: { language: 'typescript' } },
   { id: 'c4', from: 'them', text: 'pushed the migration, can you check?', at: now - 120000 + 100000 }
 ]
@@ -90,7 +143,11 @@ const requests = {
   'chat.get': () => chat,
   'chat.read': () => state,
   'notes.get': () => [{ id: 'n1', author: 'them' as const, authorName: 'Asha (air)', text: 'Refund API contract frozen at v2', at: now - 5000000 }],
-  'history.get': () => []
+  'history.get': () => [],
+  'templates.get': () => [],
+  'room.get': () => state.rooms[0],
+  'room.view': () => ({ ok: true as const }),
+  'room.read': () => state
 }
 
 export default defineCheck({

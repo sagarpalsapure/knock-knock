@@ -14,8 +14,8 @@ import { networkInterfaces } from 'node:os'
 import { newNonce, parseSigned, requestAad, responseAad, seal, signRequest, signResponse, unseal, verifyResponse, type ParsedSigned } from './secure'
 
 export const APP = 'knock-knock'
-/** 2: link keys and signed requests (v0.3). 3: sealed (encrypted) bodies (v0.4). */
-export const PROTOCOL = 3
+/** 2: link keys and signed requests (v0.3). 3: sealed (encrypted) bodies (v0.4). 4: reactions, receipts, edits, presence, rooms, diffs (v0.5). */
+export const PROTOCOL = 4
 /** Peers below this can't be knocked. */
 export const MIN_PROTOCOL = 2
 /** Peers at or above this get encrypted bodies. */

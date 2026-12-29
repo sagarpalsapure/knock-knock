@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "knock-knock",
   "name": "Knock Knock",
-  "version": "0.4.0",
-  "description": "Knock on a nearby laptop and start chatting, then let your Claude sessions hand tasks and context to your colleague's. See who runs Orca on your Wi-Fi, knock, chat, and send handoffs that your colleague approves before they reach their agent. Nothing leaves your local network.",
+  "version": "0.5.0",
+  "description": "Knock on a nearby laptop and start chatting, then let your Claude sessions hand tasks, diffs and context to your colleague's. Chat with read ticks, reactions and replies, team rooms, a shared task board, focus mode, and warnings when you both edit the same file. Your colleague approves every handoff before it reaches their agent. Nothing leaves your local network.",
   "license": "MIT",
   "author": {
     "name": "Sagar Palsapure",
@@ -59,6 +59,18 @@
         "title": "Deliver follow-ups in a thread I already approved to the same session",
         "type": "boolean",
         "default": true
+      },
+      {
+        "key": "dailyDigest",
+        "title": "Show a morning digest (what's waiting, what got done) once a day after 9:00",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "retentionDays",
+        "title": "Auto-clean: delete chat messages, closed handoffs and history older than this many days (0 keeps everything)",
+        "type": "number",
+        "default": 0
       }
     ],
     "mcpServers": [

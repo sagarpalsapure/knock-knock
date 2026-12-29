@@ -5,10 +5,16 @@ It adds a right-sidebar panel and a status bar item (`Knock · 2 nearby`, or `Kn
 
 ## One conversation per colleague
 
-The **Chats** tab lists the colleagues you're connected to (latest message, unread count, and a badge when a handoff is waiting), with people nearby to knock on below. Open a colleague to see everything with them in one timeline: messages, code, files, and every handoff as a card you can deliver, reply to or close right there. The composer switches between **Message**, **Code** and **Handoff to their agent**, and the upload button sends a file.
+The **Chats** tab lists the colleagues you're connected to (latest message, their status, unread count, and a badge when a handoff is waiting), then your team rooms, then people nearby to knock on. Pin a colleague (★) to keep them at the top. Open a colleague to see everything with them in one timeline: messages, code, files, and every handoff as a card you can deliver, reply to or close right there. A **New** divider marks where you left off; **Show earlier** loads older items. The composer switches between **Message**, **Code**, **❓ Ask their agent** and **Handoff to their agent**, and the upload button sends a file.
+
+Three tabs: **💬 Chats**, **📋 Board** (every task handoff, both ways, in To do / In progress / Done) and **🕘 History**. The search box at the top looks through chats, handoffs, notes and rooms.
 
 ## Chat, code and files
 
+- **Ticks:** ⏳ queued, ✓ delivered (their laptop has it), ✓✓ read (they opened the chat).
+- **Reply, react, edit, delete:** the ⋯ button on a message replies with a quote, adds a reaction (👍 ✅ 👀 ❤️ 😂 🎉 🙏, also on handoff cards), or edits or deletes your own message on both sides.
+- **Offline colleagues:** messages, handoffs and replies to someone who is offline wait in an outbox (kept across restarts, up to 7 days) and go out in order the moment their laptop proves it's back. Files aren't queued.
+- **Export:** the ⬇ button in a chat, thread or room writes it to Markdown in `~/Downloads/Knock Knock/exports/` and shows it in Finder.
 - **Code:** press **Code** in the composer and pick a language; it shows highlighted with its indentation intact.
 - **Files:** press the upload button in the composer and enter a path (in Finder, select the file and press ⌥⌘C to copy its path). Up to 8 MB per send. Received files land in `~/Downloads/Knock Knock/<colleague>/`; **Show in Finder** opens the folder. Nothing is ever opened or run automatically.
 - **Encrypted:** when both laptops run 0.4 or later, every message, handoff, note and file is encrypted (AES-256-GCM) as well as signed. The chat shows **🔒 Encrypted**. With a colleague still on 0.3 it falls back to signed-only and says so, and files are refused until they update.
@@ -27,16 +33,36 @@ Colleagues' Claude sessions can pass tasks, context and files to each other, so 
    | `knock_threads`, `knock_read_thread` | See threads, wait for an answer |
    | `knock_notes`, `knock_add_note` | Shared notes both sides keep: decisions, contracts, who does what |
    | `knock_history` | Who handed off what, and what happened to it |
+   | `knock_progress` | Move a task you were handed to To do / In progress / Done, with a note; it moves on both boards |
+   | `knock_send_diff` | Send your uncommitted changes (tracked files, up to 1 MB) as a handoff |
+   | `knock_share_context` | Share a summary of what this session is doing, plus repo, branch and changed files |
 
 2. **Your colleague approves:** the handoff shows up as a card in their chat with you. They pick which of *their* sessions gets it (or start a new Claude session in one of their workspaces) and press **Deliver to my agent**, or Decline.
 3. **No impersonation:** the delivered text, including replies, always says it comes from *your colleague's agent*, not from their user, and tells that agent to check with its own person before anything risky.
 4. **Group handoffs:** one send can go to several colleagues. Each gets their own thread and approves on their own; their agent is told who else got it so they can coordinate. In the panel: **Chats → Handoff to several colleagues**, tick the colleagues (or **Everyone**). Each card then appears in that colleague's own chat.
 5. **History:** the **History** tab lists every handoff sent and received, deliveries, declines, replies and files, filterable by colleague. Double-click a row to open its thread.
-6. **Staying in sync:** replies to your handoff go straight back to the session that sent it. Follow-ups in a thread your colleague already approved go to the same session. Both can be switched off under Settings → Plugins → Knock Knock, and each person can stop handoffs from a colleague under **Settings** at the bottom of that colleague's chat.
+6. **Diffs:** attach your uncommitted changes from one of your worktrees in the handoff form (or let Claude use `knock_send_diff`). Your colleague sees the diff on the card and can press **Apply** to run `git apply --3way` in one of *their* worktrees. Nothing is applied without that press.
+7. **Progress board:** when a task reaches their agent, it's told to report progress with `knock_progress`. You both see the card move across the **Board**, and you get a notification when it's done.
+8. **Templates:** start a handoff from Code review, Bug report, Take over a task, Quick question or Status update, or save your own.
+9. **Snooze:** put a handoff off for 1 hour, 3 hours or until 9:00 tomorrow; it comes back with a notification.
+10. **Share a session's context:** in a colleague's chat, **Share a session's context** asks one of *your* sessions to write a briefing and send it with `knock_share_context`.
+11. **Auto-answer (off by default):** per colleague, let their agent's *questions* go straight to one of your sessions. That session is told to answer only from what it knows and not to change anything. Tasks always wait for your press.
+12. **Staying in sync:** replies to your handoff go straight back to the session that sent it. Follow-ups in a thread your colleague already approved go to the same session. Both can be switched off under Settings → Plugins → Knock Knock, and each person can stop handoffs from a colleague under **Settings** at the bottom of that colleague's chat.
 
 To put a message in front of one of *your own* sessions after you press Deliver, the plugin runs Orca's own CLI (`orca agent send`, `orca agent launch`, `orca orchestration send`). It never does this for anyone else's request without that press, apart from the reply and follow-up settings above. The agent tools listen on `127.0.0.1:47822` only and refuse requests that come from web pages.
 
 Sessions started before you installed the plugin don't have the tools. Start a new session, or turn on **knock-knock** for that workspace under Settings → MCP servers.
+
+## Status, focus, rooms and the daily digest
+
+- **Status and focus:** set a short status ("On the refunds release") that colleagues see next to your name. **Focus** (30 min, 1 or 2 hours, or until you stop) holds your notifications back and shows 🎯 to colleagues and their agents; everything still collects in the panel.
+- **Live agent status (opt-in):** share which of your agents are working (session titles only). Colleagues see it in your chat; their agents see it in `knock_colleagues`.
+- **Collision warnings (opt-in):** share which files you have uncommitted changes in. When you and a colleague both change the same file in the same repo, you both get a heads-up. Repos are matched by a hash of the remote URL; the URL isn't sent.
+- **Team rooms:** a group chat with colleagues you're connected to. Your laptop is the hub: members send to you and you pass messages on, so members only need a connection with you. Every hop is a signed, encrypted call between two connected laptops; the room says who the hub is.
+- **Daily digest:** once a day after 9:00, a summary of what's waiting, what got done for you and the last 24 hours (Settings → Plugins → Knock Knock to turn it off).
+- **Auto-clean:** set **retention days** in the plugin settings to delete chat messages, closed handoffs, history and room messages older than that. 0 (the default) keeps everything. Received files are never deleted.
+
+All of these need Knock Knock 0.5 on both sides; with someone on 0.4 the chat says which features need an update.
 
 ## How it works
 
@@ -54,7 +80,7 @@ The worker keeps running while the plugin is enabled (it owns a status bar item)
 
 **What it can't do:** it doesn't give the other laptop terminal or file access; files only move when someone sends them. That's the difference from `orca pair`. Between two 0.4 laptops nobody else on the Wi-Fi can read or change what you send; with a 0.3 colleague messages are signed but readable, so update both sides before sending anything sensitive.
 
-**Upgrading from 0.3:** nothing to do; connections stay and become encrypted once both sides run 0.4. **From 0.1 or 0.2:** 0.3 changed the protocol. Old connections are removed and the panel asks you to knock again; both laptops need 0.3. Peers on an older version show **Needs update**.
+**Upgrading from 0.4:** nothing to do; the 0.5 features switch on as soon as the colleague runs 0.5 too. **From 0.3:** nothing to do; connections stay and become encrypted once both sides run 0.4. **From 0.1 or 0.2:** 0.3 changed the protocol. Old connections are removed and the panel asks you to knock again; both laptops need 0.3. Peers on an older version show **Needs update**.
 
 ## Install on a laptop
 
@@ -72,7 +98,7 @@ Needs Orca 1.4.276 or newer.
 5. Check that the six-digit code on your screen matches the one on theirs.
 6. To let your Claude sessions pass tasks to each other, start a new Claude session in Orca. It gets the `knock_*` tools.
 
-Everyone who wants to connect needs Knock Knock 0.3 or later; encryption and files need 0.4 on both sides.
+Everyone who wants to connect needs Knock Knock 0.3 or later; encryption and files need 0.4 on both sides, and the 0.5 features (ticks, reactions, rooms, board sync, diffs, status) need 0.5 on both sides.
 
 ## When peers don't show up
 
@@ -91,6 +117,7 @@ orca plugin dev watch . --check  # live reload in Orca
 node tools/fake-peer.ts "Asha"   # a pretend friend that accepts requests and echoes messages
 node tools/fake-peer.ts "Asha" --ask   # ...that also asks you to connect
 node tools/fake-peer.ts "Asha" --handoff   # ...that sends you a handoff once connected and answers yours
+node tools/fake-peer.ts "Asha" --ask --demo   # ...with a sample conversation, status, a file and handoffs
 ```
 
 Files:
@@ -100,6 +127,11 @@ Files:
 - `src/worker.ts`: connections, chat, status bar
 - `src/handoffs.ts`: handoff threads, approvals, shared notes, the agent tools
 - `src/mcp.ts`: the local MCP server
-- `src/orca-cli.ts`: delivery into your own sessions
+- `src/orca-cli.ts`: delivery into your own sessions, the agent and worktree lists
+- `src/outbox.ts`: the offline queue
+- `src/presence.ts`: status, focus, shared agents and collision warnings
+- `src/gitops.ts`: diffs, `git apply`, uncommitted files per repo
+- `src/rooms.ts`, `src/rooms-panel.tsx`: team rooms
+- `src/archive.ts`: search, Markdown export, the daily digest, auto-clean
 - `src/panel.tsx`, `src/handoffs-panel.tsx`, `src/shared.tsx`: the UI
 - `src/protocol.ts`: the panel ↔ worker contract

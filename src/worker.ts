@@ -12,8 +12,13 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import { hostname, userInfo } from 'node:os'
 import type { OrcaWorkerApi } from 'orca/worker'
+import { setupArchive } from './archive'
+import { V5, plain, type OutRef, type PeerCtx } from './ctx'
 import { checkWire, readForSend, reveal, saveIncoming, formatSize } from './files'
 import { setupHandoffs } from './handoffs'
+import { Outbox } from './outbox'
+import { setupPresence } from './presence'
+import { setupRooms } from './rooms'
 import {
   isLocalNetwork,
   lanAddresses,
@@ -57,6 +62,9 @@ const MAX_MESSAGES = 300
 const MAX_TEXT = 8000
 const STATUS_ID = 'knock-knock-status'
 const VERIFY_EVERY_MS = 15000
+const OUTBOX_RETRY_MS = 30000
+/** Quick reactions on messages and handoff cards. */
+export const REACTIONS = ['👍', '✅', '👀', '❤️', '😂', '🎉', '🙏']
 /** Everything to stop on deactivate (tests run two workers in one process). */
 const cleanups = new Set<() => unknown>()
 
@@ -73,7 +81,13 @@ export default function activate(orca: OrcaWorkerApi): void {
   /** Latest chat line per colleague, for the chat list. */
   const lastLine = new Map<string, { text: string; at: number; from: 'me' | 'them' }>()
   const preview = (m: ChatMessage) => ({
-    text: m.file ? `📎 ${m.file.name}` : m.code ? `‹code› ${m.text.split('\n')[0].slice(0, 60)}` : m.text.slice(0, 120),
+    text: m.deleted
+      ? 'Message deleted'
+      : m.file
+        ? `📎 ${m.file.name}`
+        : m.code
+          ? `‹code› ${m.text.split('\n')[0].slice(0, 60)}`
+          : `${m.status === 'queued' ? '⏳ ' : ''}${m.text.slice(0, 120)}`,
     at: m.at,
     from: m.from
   })
@@ -91,7 +105,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   const me = () => ({ id: selfId, name: displayName || defaultName(), host })
 
   const log = (msg: string) => console.log(`[knock-knock] ${msg}`)
+  /** Focus mode holds notifications back; the panel and status bar still count everything. */
   const notify = (title: string, body?: string) => {
+    if (presence?.focused()) return
     void orca.host.call('notifications.show', { title, body }).catch(() => {})
   }
 
@@ -101,6 +117,20 @@ export default function activate(orca: OrcaWorkerApi): void {
   async function readChat(peerId: string): Promise<ChatMessage[]> {
     const v = await orca.storage.get(chatKey(peerId))
     return Array.isArray(v) ? (v as unknown as ChatMessage[]) : []
+  }
+  async function writeChat(peerId: string, list: ChatMessage[]) {
+    await orca.storage.set(chatKey(peerId), plain(list.slice(-MAX_MESSAGES)) as unknown as never)
+    if (list.length) lastLine.set(peerId, preview(list[list.length - 1]))
+    else lastLine.delete(peerId)
+  }
+  /** Changes one stored message and tells the panel. Returns null when there's no such message. */
+  async function updateChat(peerId: string, id: string, fn: (m: ChatMessage) => boolean | void): Promise<ChatMessage[] | null> {
+    const list = await readChat(peerId)
+    const m = list.find((x) => x.id === id)
+    if (!m || fn(m) === false) return null
+    await writeChat(peerId, list)
+    orca.panels.post('chat.updated', plain({ peerId, message: m }))
+    return list
   }
   async function appendChat(peerId: string, message: ChatMessage): Promise<ChatMessage[]> {
     const list = await readChat(peerId)
@@ -138,13 +168,20 @@ export default function activate(orca: OrcaWorkerApi): void {
         online: isOnline(peers.get(l.peerId)),
         code: l.key ? pairingCode(l.key) : null,
         encrypted: (l.pv ?? 0) >= SEAL_PROTOCOL,
-        last: lastLine.get(l.peerId) ?? null
+        last: lastLine.get(l.peerId) ?? null,
+        pv: l.pv ?? 0,
+        presence: presence?.of(l.peerId) ?? null,
+        queued: outbox.count(l.peerId)
       }))
       .sort((a, b) => b.since - a.since)
     return {
       me: { id: selfId, name: me().name, ips: lanAddresses().map((a) => a.ip), port: node.port, error: node.error, notice },
       peers: peerList,
-      links: linkList
+      links: linkList,
+      status: presence?.status() ?? { text: '', focus: false, until: null, shareAgents: false, shareEdits: false },
+      collisions: presence?.collisions() ?? [],
+      digest: archive?.digest() ?? null,
+      rooms: rooms?.list() ?? []
     }
   }
 
@@ -156,8 +193,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     const unread = s.links.reduce((n, l) => n + l.unread, 0)
     const incoming = s.links.filter((l) => l.state === 'incoming').length
     const handoffsPending = handoffs?.pendingCount() ?? 0
-    const attention = unread + incoming + handoffsPending
-    const text = attention ? `Knock · ${attention} new` : `Knock · ${nearby} nearby`
+    const roomUnread = rooms?.unread() ?? 0
+    const attention = unread + incoming + handoffsPending + roomUnread
+    const text = `${presence?.focused() ? '🎯 ' : ''}${attention ? `Knock · ${attention} new` : `Knock · ${nearby} nearby`}`
     const key = `${text}|${attention > 0}`
     if (key !== lastStatus) {
       lastStatus = key
@@ -165,7 +203,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         .call('statusBar.update', {
           id: STATUS_ID,
           text,
-          tone: attention ? 'accent' : nearby ? 'success' : 'neutral',
+          tone: presence?.focused() ? 'neutral' : attention ? 'accent' : nearby ? 'success' : 'neutral',
           tooltip: node.error
             ? node.error
             : `${nearby} Orca nearby · ${incoming} knock(s) · ${unread} unread · ${handoffsPending} handoff(s) waiting. Open the Knock Knock panel.`
@@ -231,6 +269,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const prev = peers.get(peerId)
     peers.set(peerId, { id: peerId, name: l.name, host: prev?.host ?? '', ip, port, v: PROTOCOL, lastSeen: Date.now(), online: true })
     if (moved || renamed || !isOnline(prev)) changed()
+    if (l.state === 'connected' && (moved || !isOnline(prev)) && outbox.count(peerId)) void flushOutbox(peerId)
   }
 
   async function verifyAddress(peerId: string, ip: string, port: number) {
@@ -316,32 +355,107 @@ export default function activate(orca: OrcaWorkerApi): void {
     return l
   }
 
+  // ---- outbox ---------------------------------------------------------------------------------
+  /** A signed call that got no answer at all (offline, timeout), as opposed to a refusal. */
+  const isNetwork = (e: unknown) => !(e instanceof PeerError) && !/signature|not connected/i.test((e as Error)?.message ?? '')
+  const rawSend = (peerId: string, path: string, body: Record<string, unknown>, timeoutMs?: number) => {
+    const l = links[peerId]
+    if (!l || l.state !== 'connected') return Promise.reject(new Error('Not connected to that colleague.'))
+    return signedPost(l.ip, l.port, path, body, signer(l), timeoutMs)
+  }
+  const outbox = new Outbox({
+    orca,
+    trySend: async (it) => {
+      await rawSend(it.peerId, it.path, it.body, 8000)
+    },
+    isNetwork,
+    onResult: (it, err) => void outboxResult(it.peerId, it.ref, err)
+  })
+  async function outboxResult(peerId: string, ref: OutRef | undefined, err: Error | null) {
+    if (ref?.chatId) {
+      await updateChat(peerId, ref.chatId, (m) => {
+        if (err) delete m.status
+        else m.status = m.status === 'read' ? 'read' : 'sent'
+      })
+      if (err) notify(`Not delivered to ${links[peerId]?.name ?? 'colleague'}`, err.message)
+    }
+    if (ref?.threadId) await handoffs.outboxResult(ref, err)
+    changed()
+  }
+  async function flushOutbox(peerId: string) {
+    const n = await outbox.flush(peerId).catch(() => 0)
+    if (n) {
+      log(`outbox: sent ${n} queued item(s) to ${links[peerId]?.name ?? peerId}`)
+      changed()
+    }
+  }
+  /** Queue behind anything already waiting, so messages arrive in order. */
+  async function sendOrQueue(peerId: string, path: string, body: Record<string, unknown>, ref?: OutRef): Promise<'sent' | 'queued'> {
+    const l = links[peerId]
+    if (!l || l.state !== 'connected') throw new Error('Not connected to that colleague.')
+    if (outbox.count(peerId)) await flushOutbox(peerId)
+    if (!outbox.count(peerId)) {
+      try {
+        await sendSigned(l, path, body)
+        return 'sent'
+      } catch (e) {
+        if (!(e as { network?: boolean }).network) throw e
+      }
+    }
+    await outbox.add(peerId, path, body, ref)
+    changed()
+    return 'queued'
+  }
+
   const envMcp = process.env.KNOCK_MCP_PORT
-  const handoffs = setupHandoffs({
+  const peerCtx: PeerCtx = {
     orca,
     connected: () =>
       Object.values(links)
         .filter((l) => l.state === 'connected')
-        .map((l) => ({ peerId: l.peerId, name: l.name, online: isOnline(peers.get(l.peerId)) })),
-    send: (peerId, path, body, timeoutMs) => {
-      const l = links[peerId]
-      if (!l || l.state !== 'connected') throw new Error('Not connected to that colleague.')
-      return signedPost(l.ip, l.port, path, body, signer(l), timeoutMs)
-    },
+        .map((l) => ({ peerId: l.peerId, name: l.name, online: isOnline(peers.get(l.peerId)), pv: l.pv ?? 0 })),
+    send: rawSend,
+    sendOrQueue,
     handleSigned: (path, fn) =>
       node.handleSigned(path, async (body, f) => {
         connectedOnly(f)
         return fn(body, f.peerId)
       }),
     peerName: (peerId) => links[peerId]?.name ?? peers.get(peerId)?.name ?? '',
-    encrypted: (peerId) => (links[peerId]?.pv ?? 0) >= SEAL_PROTOCOL,
+    pv: (peerId) => links[peerId]?.pv ?? 0,
     me,
     notify,
     log,
-    changed: () => void changed(),
-    mcpPort: envMcp !== undefined && envMcp !== '' ? Number(envMcp) : undefined
+    changed: () => void changed()
+  }
+  const presence = setupPresence(peerCtx)
+  cleanups.add(() => presence.stop())
+  const rooms = setupRooms(peerCtx)
+  const handoffs = setupHandoffs({
+    ...peerCtx,
+    encrypted: (peerId) => (links[peerId]?.pv ?? 0) >= SEAL_PROTOCOL,
+    mcpPort: envMcp !== undefined && envMcp !== '' ? Number(envMcp) : undefined,
+    presence: (peerId) => presence.of(peerId)
   })
   cleanups.add(() => handoffs.stop())
+  const archive = setupArchive({
+    orca,
+    peers: () => Object.values(links).map((l) => ({ peerId: l.peerId, name: l.name })),
+    readChat,
+    writeChat,
+    threads: () => handoffs.threads(),
+    readNotes: (peerId) => handoffs.readNotes(peerId),
+    rooms: () => rooms.all(),
+    history: () => handoffs.history(),
+    unread: () => Object.values(links).reduce((n, l) => n + l.unread, 0) + rooms.unread(),
+    pruneHandoffs: (c) => handoffs.prune(c),
+    pruneRooms: (c) => rooms.prune(c),
+    notify,
+    focused: () => presence.focused(),
+    changed: () => void changed(),
+    log
+  })
+  cleanups.add(() => archive.stop())
 
   node.handle('/hello', async (body, { ip }) => {
     if (body.from) sawPeer(fromBody(body, ip))
@@ -438,14 +552,29 @@ export default function activate(orca: OrcaWorkerApi): void {
     connectedOnly(f)
     delete links[f.peerId]
     await saveLinks()
-    await handoffs.peerRemoved(f.peerId)
+    await forgetPeer(f.peerId)
     changed()
     return { ok: true }
   })
 
+  async function forgetPeer(peerId: string) {
+    await handoffs.peerRemoved(peerId)
+    await rooms.peerRemoved(peerId)
+    await outbox.drop(peerId)
+    presence.forget(peerId)
+  }
+
   node.handleSigned('/verify', async (body, f) => {
     connectedOnly(f)
+    const before = links[f.peerId]?.pv ?? 0
     raiseProtocol(f.peerId, body.v)
+    // They just started (or moved): send what waited for them, and our status.
+    if (body.hello || (links[f.peerId]?.pv ?? 0) > before) {
+      setTimeout(() => {
+        void flushOutbox(f.peerId)
+        void presence.sendTo(f.peerId)
+      }, 300)
+    }
     return { ok: true, id: selfId, name: me().name, v: PROTOCOL }
   })
 
@@ -456,12 +585,78 @@ export default function activate(orca: OrcaWorkerApi): void {
     const message: ChatMessage = { id: m.id.slice(0, 64), from: 'them', text: m.text.slice(0, MAX_TEXT), at: Date.now() }
     const code = m.code as Record<string, unknown> | undefined
     if (code && typeof code.language === 'string') message.code = { language: code.language.replace(/[^\w+#.-]/g, '').slice(0, 20) || 'text' }
+    if (typeof m.replyTo === 'string') {
+      const quoted = (await readChat(f.peerId)).find((x) => x.id === m.replyTo)
+      if (quoted) message.replyTo = { id: quoted.id, text: preview(quoted).text, from: quoted.from }
+    }
     await appendChat(f.peerId, message)
     if (viewing !== f.peerId) {
       l.unread += 1
       await saveLinks()
       notify(l.name, message.text.length > 140 ? `${message.text.slice(0, 140)}…` : message.text)
     }
+    changed()
+    return { ok: true }
+  })
+
+  // Read receipts: ids of my messages they have seen.
+  node.handleSigned('/read', async (body, f) => {
+    connectedOnly(f)
+    const ids = new Set(Array.isArray(body.ids) ? body.ids.slice(0, 500).map(String) : [])
+    if (!ids.size) return { ok: true }
+    const list = await readChat(f.peerId)
+    const hit = list.filter((m) => m.from === 'me' && ids.has(m.id) && m.status !== 'read')
+    if (!hit.length) return { ok: true }
+    for (const m of hit) m.status = 'read'
+    await writeChat(f.peerId, list)
+    for (const m of hit) orca.panels.post('chat.updated', plain({ peerId: f.peerId, message: m }))
+    return { ok: true }
+  })
+
+  node.handleSigned('/react', async (body, f) => {
+    connectedOnly(f)
+    const emoji = String(body.emoji ?? '')
+    if (!REACTIONS.includes(emoji)) throw new Error('bad_reaction')
+    const on = body.on === true
+    if (typeof body.threadId === 'string') {
+      await handoffs.setReaction(body.threadId, f.peerId, emoji, on)
+      return { ok: true }
+    }
+    const done = await updateChat(f.peerId, String(body.id ?? ''), (m) => {
+      const r: Reactions = { ...(m.reactions ?? {}) }
+      const list = (r[emoji] ?? []).filter((x) => x !== 'them')
+      r[emoji] = on ? [...list, 'them'] : list
+      if (!r[emoji].length) delete r[emoji]
+      m.reactions = r
+    })
+    if (!done) throw new Error('unknown_message')
+    return { ok: true }
+  })
+
+  /** They edit or delete their own message: only messages that came from them. */
+  node.handleSigned('/edit', async (body, f) => {
+    connectedOnly(f)
+    const text = String(body.text ?? '').slice(0, MAX_TEXT)
+    if (!text.trim()) throw new Error('bad_message')
+    const done = await updateChat(f.peerId, String(body.id ?? ''), (m) => {
+      if (m.from !== 'them' || m.deleted || m.file) return false
+      m.text = text
+      m.edited = Date.now()
+    })
+    if (!done) throw new Error('unknown_message')
+    changed()
+    return { ok: true }
+  })
+  node.handleSigned('/delete', async (body, f) => {
+    connectedOnly(f)
+    const done = await updateChat(f.peerId, String(body.id ?? ''), (m) => {
+      if (m.from !== 'them') return false
+      m.deleted = true
+      m.text = ''
+      delete m.code
+      delete m.reactions
+    })
+    if (!done) throw new Error('unknown_message')
     changed()
     return { ok: true }
   })
@@ -531,7 +726,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!l) return state()
     delete links[peerId]
     await saveLinks()
-    await handoffs.peerRemoved(peerId)
+    await forgetPeer(peerId)
     // Tell the other side, but don't fail if it is offline.
     const tell =
       l.state === 'outgoing'
@@ -580,9 +775,19 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { ok: true as const }
   })
   orca.panels.handle('chat.read', async ({ peerId }) => {
-    if (links[peerId] && links[peerId].unread) {
-      links[peerId].unread = 0
+    const l = links[peerId]
+    if (l && l.unread) {
+      l.unread = 0
       await saveLinks()
+    }
+    if (l?.state === 'connected') {
+      const list = await readChat(peerId)
+      const fresh = list.filter((m) => m.from === 'them' && !m.seen)
+      if (fresh.length) {
+        for (const m of fresh) m.seen = true
+        await writeChat(peerId, list)
+        if ((l.pv ?? 0) >= V5) void sendOrQueue(peerId, '/read', { ids: fresh.map((m) => m.id) }).catch(() => {})
+      }
     }
     return changed()
   })
@@ -590,6 +795,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     try {
       return await signedPost(l.ip, l.port, path, body, signer(l), timeoutMs)
     } catch (e) {
+      if (isNetwork(e)) {
+        throw Object.assign(new Error(`Not delivered: ${l.name} is not reachable right now (${(e as Error).message})`), { network: true })
+      }
       // Only a refusal signed with the link key may end the connection.
       if (e instanceof PeerError && e.signed && e.message === 'not_connected') {
         delete links[l.peerId]
@@ -597,12 +805,12 @@ export default function activate(orca: OrcaWorkerApi): void {
         changed()
         throw new Error('They are no longer connected. Press Knock to ask again.')
       }
-      if (e instanceof PeerError && e.message === 'unknown_path') throw new Error(`${l.name} needs Knock Knock 0.4 or later for this.`)
+      if (e instanceof PeerError && e.message === 'unknown_path') throw new Error(`${l.name} needs a newer Knock Knock for this.`)
       throw new Error(`Not delivered: ${(e as Error).message}`)
     }
   }
 
-  orca.panels.handle('chat.send', async ({ peerId, text, language }) => {
+  orca.panels.handle('chat.send', async ({ peerId, text, language, replyTo }) => {
     const l = links[peerId]
     if (!l || l.state !== 'connected') throw new Error('Not connected to that Orca.')
     const lang = typeof language === 'string' ? language.replace(/[^\w+#.-]/g, '').slice(0, 20) : ''
@@ -611,8 +819,108 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!clean.trim()) return readChat(peerId)
     const message: ChatMessage = { id: randomUUID(), from: 'me', text: clean, at: Date.now() }
     if (lang) message.code = { language: lang }
-    await sendSigned(l, '/message', { message: { id: message.id, text: clean, ...(lang ? { code: { language: lang } } : {}) } })
+    if (replyTo) {
+      const quoted = (await readChat(peerId)).find((x) => x.id === replyTo)
+      if (quoted) message.replyTo = { id: quoted.id, text: preview(quoted).text, from: quoted.from }
+    }
+    const how = await sendOrQueue(
+      peerId,
+      '/message',
+      { message: { id: message.id, text: clean, ...(lang ? { code: { language: lang } } : {}), ...(message.replyTo ? { replyTo: message.replyTo.id } : {}) } },
+      { chatId: message.id }
+    )
+    message.status = how === 'queued' ? 'queued' : 'sent'
     return appendChat(peerId, message)
+  })
+
+  orca.panels.handle('chat.edit', async ({ peerId, id, text }) => {
+    const l = links[peerId]
+    if (!l || l.state !== 'connected') throw new Error('Not connected to that Orca.')
+    if ((l.pv ?? 0) < V5) throw new Error(`${l.name} needs Knock Knock 0.5 to see edits.`)
+    const clean = String(text).trim().slice(0, MAX_TEXT)
+    if (!clean) throw new Error('Empty message. Delete it instead.')
+    const m = (await readChat(peerId)).find((x) => x.id === id)
+    if (!m || m.from !== 'me' || m.deleted || m.file) throw new Error('You can only edit your own messages.')
+    if (m.status !== 'queued') await sendOrQueue(peerId, '/edit', { id, text: clean })
+    else await outboxEditQueued(peerId, id, clean)
+    return (await updateChat(peerId, id, (x) => {
+      x.text = clean
+      x.edited = Date.now()
+    })) ?? readChat(peerId)
+  })
+
+  orca.panels.handle('chat.delete', async ({ peerId, id }) => {
+    const l = links[peerId]
+    if (!l || l.state !== 'connected') throw new Error('Not connected to that Orca.')
+    if ((l.pv ?? 0) < V5) throw new Error(`${l.name} needs Knock Knock 0.5 to see deletes.`)
+    const m = (await readChat(peerId)).find((x) => x.id === id)
+    if (!m || m.from !== 'me') throw new Error('You can only delete your own messages.')
+    await sendOrQueue(peerId, '/delete', { id })
+    return (await updateChat(peerId, id, (x) => {
+      x.deleted = true
+      x.text = ''
+      delete x.code
+      delete x.reactions
+    })) ?? readChat(peerId)
+  })
+
+  /** A queued message edited before it went out: change what will be sent. */
+  async function outboxEditQueued(peerId: string, id: string, text: string) {
+    await sendOrQueue(peerId, '/edit', { id, text })
+  }
+
+  orca.panels.handle('react', async ({ peerId, id, threadId, emoji }) => {
+    const l = links[peerId]
+    if (!l || l.state !== 'connected') throw new Error('Not connected to that Orca.')
+    if (!REACTIONS.includes(emoji)) throw new Error('Unknown reaction.')
+    if ((l.pv ?? 0) < V5) throw new Error(`${l.name} needs Knock Knock 0.5 to see reactions.`)
+    let on: boolean | null = null
+    if (threadId) on = await handoffs.react(threadId, peerId, 'me', emoji)
+    else if (id) {
+      await updateChat(peerId, id, (m) => {
+        const r: Reactions = { ...(m.reactions ?? {}) }
+        const list = r[emoji] ?? []
+        on = !list.includes('me')
+        r[emoji] = on ? [...list, 'me'] : list.filter((x) => x !== 'me')
+        if (!r[emoji].length) delete r[emoji]
+        m.reactions = r
+      })
+    }
+    if (on === null) throw new Error('That message is gone.')
+    await sendOrQueue(peerId, '/react', { ...(threadId ? { threadId } : { id }), emoji, on })
+    return { ok: true as const }
+  })
+
+  orca.panels.handle('search', async ({ q }) => plain(await archive.search(String(q ?? ''))))
+  orca.panels.handle('export', async ({ peerId, threadId, roomId }) => {
+    const path = threadId ? await archive.exportThread(threadId) : roomId ? await archive.exportRoom(roomId) : peerId ? await archive.exportChat(peerId) : null
+    if (!path) throw new Error('Nothing to export.')
+    await reveal(path).catch(() => {})
+    return { path }
+  })
+  orca.panels.handle('status.set', async (input) => {
+    await presence.set(input ?? {})
+    return plain(changed())
+  })
+  orca.panels.handle('digest.get', async () => {
+    await archive.refreshDigest()
+    return plain(changed())
+  })
+  orca.panels.handle('digest.dismiss', async () => {
+    await archive.dismissDigest()
+    return plain(changed())
+  })
+  orca.panels.handle('room.create', async ({ name, peerIds }) => {
+    await rooms.create(name, peerIds)
+    return plain(changed())
+  })
+  orca.panels.handle('room.read', async ({ roomId }) => {
+    await rooms.read(roomId)
+    return plain(changed())
+  })
+  orca.panels.handle('room.leave', async ({ roomId }) => {
+    await rooms.leave(roomId)
+    return plain(changed())
   })
 
   orca.panels.handle('chat.sendFile', async ({ peerId, path }) => {
@@ -701,16 +1009,27 @@ export default function activate(orca: OrcaWorkerApi): void {
     } catch (e) {
       log(`start failed: ${(e as Error).message}`)
     }
+    await outbox.load().catch(() => {})
+    await rooms.start().catch((e) => log(`rooms failed: ${(e as Error).message}`))
     await handoffs.start().catch((e) => log(`handoffs failed: ${(e as Error).message}`))
+    await presence.start().catch((e) => log(`presence failed: ${(e as Error).message}`))
+    await archive.start().catch((e) => log(`archive failed: ${(e as Error).message}`))
     changed()
+    const retry = setInterval(() => {
+      for (const peerId of outbox.peers()) if (links[peerId]?.state === 'connected') void flushOutbox(peerId)
+    }, OUTBOX_RETRY_MS)
+    cleanups.add(() => clearInterval(retry))
     // Tell connected peers where we are now (the port may have changed). The request is signed,
     // so this is the proof they need to update our address; a beacon alone never is.
     for (const l of Object.values(links)) {
       if (l.state !== 'connected' || !node.port) continue
       void signedPost(l.ip, l.port, '/verify', { hello: true, v: PROTOCOL }, signer(l), 3000)
         .then((res) => {
-          if (res.id === l.peerId) raiseProtocol(l.peerId, res.v)
-          if (res.id === l.peerId) proven(l.peerId, l.ip, l.port, typeof res.name === 'string' ? res.name.slice(0, 80) : undefined)
+          if (res.id !== l.peerId) return
+          raiseProtocol(l.peerId, res.v)
+          proven(l.peerId, l.ip, l.port, typeof res.name === 'string' ? res.name.slice(0, 80) : undefined)
+          void flushOutbox(l.peerId)
+          void presence.sendTo(l.peerId)
         })
         .catch(() => {})
     }

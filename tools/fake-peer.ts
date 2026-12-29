@@ -175,6 +175,13 @@ node.handleSigned('/handoff', async (b, f) => {
       message: { id: randomUUID(), body: `Got it (${name}'s agent). Working on "${th.title}". I will report back in this thread.` }
     }, signer(f.peerId, l)).catch((e) => console.log('handoff reply failed', e.message))
   }, 1500)
+  // Move it across the sender's board like a real agent would (knock_progress).
+  if ((th as { kind?: string }).kind === 'task') {
+    const progress = (p: string, note: string, ms: number) =>
+      setTimeout(() => void signedPost(l.ip, l.port, '/handoff-status', { threadId: th.id, status: 'progress', progress: p, note }, signer(f.peerId, l)).catch(() => {}), ms)
+    progress('doing', 'reading the code', 3000)
+    progress('done', 'done, PR is up', 9000)
+  }
   return { ok: true, status: 'delivered' }
 })
 node.handleSigned('/handoff-status', async (_b, f) => {
@@ -191,10 +198,24 @@ node.handleSigned('/file', async (b, f) => {
   console.log(`file from ${l.name}: ${file.name} (${file.size} bytes, ${f.sealed ? 'encrypted' : 'NOT encrypted'})`)
   return { ok: true }
 })
+// 0.5 endpoints: accept them so the real worker's ticks, reactions, edits and status work.
+for (const path of ['/read', '/react', '/edit', '/delete', '/presence', '/room-invite', '/room-msg', '/room-close']) {
+  node.handleSigned(path, async (b, f) => {
+    live(f.peerId)
+    if (path !== '/presence') console.log(`${path}`, JSON.stringify(b).slice(0, 160))
+    return { ok: true }
+  })
+}
 node.handleSigned('/message', async (b, f) => {
   const l = live(f.peerId)
   const text = String((b.message as { text: string }).text)
   console.log(`${l.name}${f.sealed ? ' 🔒' : ''}: ${text}`)
+  const mid = String((b.message as { id: string }).id)
+  // Read it a moment later, and react now and then.
+  setTimeout(() => {
+    void signedPost(l.ip, l.port, '/read', { ids: [mid] }, signer(f.peerId, l)).catch(() => {})
+    if (/thanks|great|done|merged|shipped/i.test(text)) void signedPost(l.ip, l.port, '/react', { id: mid, emoji: '🎉', on: true }, signer(f.peerId, l)).catch(() => {})
+  }, 500)
   setTimeout(() => {
     void signedPost(l.ip, l.port, '/message', { message: { id: randomUUID(), text: `👋 ${name} got: "${text}"` } }, signer(f.peerId, l))
       .catch((e) => console.log('reply failed', e.message))
@@ -221,11 +242,16 @@ async function runDemo(peerId: string, l: Link) {
     const buf = readFileSync(`${dir}/${name}`)
     return { name, size: buf.length, sha256: createHash('sha256').update(buf).digest('hex'), data: buf.toString('base64') }
   }
+  const status = (text: string, focus = false) =>
+    signedPost(l.ip, l.port, '/presence', { presence: { text, focus, until: focus ? Date.now() + 45 * 60000 : null, agents: [{ title: 'Refund endpoint', state: 'working', repo: 'shop' }, { title: 'Checkout flaky test', state: 'done', repo: 'shop' }] } }, signer(peerId, l)).catch(() => {})
   if (demo === 'short') {
+    await status('Design review', true)
     await say('thanks for reviewing the checkout PR yesterday 🙏')
     await say('merged it this morning, prod looks fine')
     return
   }
+  await status('On the refunds release')
+  setInterval(() => void status('On the refunds release'), 50000)
   await say('hey! morning 👋')
   await say("I'm picking up the refunds work today. Spec is almost final")
   await say('this is the idempotency check we agreed on:')

@@ -2,11 +2,12 @@
 import { assert, mockHost, mount, test } from 'orca/testing'
 import * as panel from './panel'
 
+const extra = { status: { text: '', focus: false, until: null, shareAgents: false, shareEdits: false }, collisions: [], digest: null, rooms: [] }
 const me = { id: 'me', name: 'Dev (laptop)', ips: ['192.168.1.10'], port: 47820, error: null, notice: null }
 const friend: LanPeer = { id: 'f1', name: 'Asha (air)', host: 'air', ip: '192.168.1.22', port: 47820, lastSeen: 1, online: true }
 
 function scripted() {
-  let s: LanState = { me, peers: [friend], links: [] }
+  let s: LanState = { ...extra, me, peers: [friend], links: [] }
   let chat: ChatMessage[] = []
   const calls: string[] = []
   const host = mockHost({
@@ -15,7 +16,7 @@ function scripted() {
       'peers.refresh': () => s,
       'peer.connect': ({ peerId }: { peerId: string }) => {
         calls.push(`connect:${peerId}`)
-        s = { ...s, links: [{ peerId, name: friend.name, state: 'outgoing', since: 1, unread: 0, online: true, code: '123 456', encrypted: true }] }
+        s = { ...s, links: [{ peerId, name: friend.name, state: 'outgoing', since: 1, unread: 0, online: true, code: '123 456', encrypted: true, pv: 4, queued: 0 }] }
         return s
       },
       'link.accept': ({ peerId }: { peerId: string }) => {
@@ -50,7 +51,7 @@ test('lists nearby Orca and sends a connect request', async () => {
 
 test('shows an incoming request and accepts it, then chats', async () => {
   const w = scripted()
-  w.setState({ me, peers: [friend], links: [{ peerId: 'f1', name: friend.name, state: 'incoming', since: 1, unread: 0, online: true, code: '123 456', encrypted: true }] })
+  w.setState({ ...extra, me, peers: [friend], links: [{ peerId: 'f1', name: friend.name, state: 'incoming', since: 1, unread: 0, online: true, code: '123 456', encrypted: true, pv: 4, queued: 0 }] })
   const view = await mount(panel, { host: w.host })
   assert.ok(view.summary().some((line) => line.includes('Asha (air) is knocking')), view.summary().join('\n'))
   await view.press({ text: '🚪 Let them in' })
@@ -71,7 +72,7 @@ test('shows an incoming request and accepts it, then chats', async () => {
 
 test('empty network shows the searching state', async () => {
   const w = scripted()
-  w.setState({ me, peers: [], links: [] })
+  w.setState({ ...extra, me, peers: [], links: [] })
   const view = await mount(panel, { host: w.host })
   assert.ok(view.summary().some((line) => line.includes('Looking for other Orca')), view.summary().join('\n'))
   await view.unmount()
@@ -95,7 +96,7 @@ test('a handoff shows inside the conversation and is delivered from its card', a
   const delivered: unknown[] = []
   const host = mockHost({
     requests: {
-      'state.get': () => ({ me, peers: [friend], links: [{ peerId: 'f1', name: friend.name, state: 'connected', since: 1, unread: 0, online: true, code: '123 456', encrypted: true }] }),
+      'state.get': () => ({ ...extra, me, peers: [friend], links: [{ peerId: 'f1', name: friend.name, state: 'connected', since: 1, unread: 0, online: true, code: '123 456', encrypted: true, pv: 4, queued: 0 }] }),
       'handoffs.get': () => hs,
       'handoffs.agents': () => ({
         agents: [{ sessionId: 's1', kind: 'chat', agent: 'claude', state: 'done', title: 'Payments API', workspace: 'api · main' }],
@@ -103,7 +104,7 @@ test('a handoff shows inside the conversation and is delivered from its card', a
       }),
       'chat.view': () => ({ ok: true as const }),
       'chat.get': () => [{ id: 'c1', from: 'them' as const, text: 'sending you the refund task', at: 0 }],
-      'chat.read': () => ({ me, peers: [friend], links: [{ peerId: 'f1', name: friend.name, state: 'connected' as const, since: 1, unread: 0, online: true, code: '123 456', encrypted: true }] }),
+      'chat.read': () => ({ ...extra, me, peers: [friend], links: [{ peerId: 'f1', name: friend.name, state: 'connected' as const, since: 1, unread: 0, online: true, code: '123 456', encrypted: true, pv: 4, queued: 0 }] }),
       'notes.get': () => [],
       'handoff.deliver': (input: unknown) => {
         delivered.push(input)
@@ -141,9 +142,10 @@ test('history tab lists who handed off what; chat shows code, files and the lock
   ]
   const revealed: unknown[] = []
   const lanState: LanState = {
+    ...extra,
     me,
     peers: [friend],
-    links: [{ peerId: 'f1', name: friend.name, state: 'connected', since: 1, unread: 0, online: true, code: '123 456', encrypted: true }]
+    links: [{ peerId: 'f1', name: friend.name, state: 'connected', since: 1, unread: 0, online: true, code: '123 456', encrypted: true, pv: 4, queued: 0 }]
   }
   const host = mockHost({
     requests: {
@@ -173,4 +175,61 @@ test('history tab lists who handed off what; chat shows code, files and the lock
   assert.deepEqual(revealed, [{ path: '/tmp/Knock Knock/Asha/spec.pdf' }])
   assert.deepEqual(chatView.errors, [])
   await chatView.unmount()
+})
+
+test('board tab, search results, message actions and rooms', async () => {
+  const lanState: LanState = {
+    ...extra,
+    me,
+    peers: [friend],
+    links: [{ peerId: 'f1', name: friend.name, state: 'connected', since: 1, unread: 0, online: true, code: '123 456', encrypted: true, pv: 4, queued: 1, presence: { text: 'On refunds', focus: true, until: null, at: 1 } }],
+    rooms: [{ id: 'r-0000aaaa', name: 'Payments', hub: 'f1', hubName: friend.name, members: [{ peerId: 'f1', name: friend.name }], messages: [], unread: 0, createdAt: 1 }]
+  }
+  const thread: HandoffThread = {
+    id: 'kk-00000001', peerId: 'f1', peerName: friend.name, direction: 'out', kind: 'task', title: 'Ship refunds',
+    createdAt: 1, updatedAt: 2, status: 'sent', remote: 'delivered', origin: null, progress: 'doing', messages: [{ id: 'm1', from: 'me', body: 'go', at: 1 }]
+  }
+  const calls: unknown[] = []
+  const host = mockHost({
+    requests: {
+      'state.get': () => lanState,
+      'handoffs.get': () => ({ threads: [thread], prefs: {}, settings: { autoReplies: true, autoFollowups: true }, agentTools: { port: 1, error: null } }),
+      'templates.get': () => [],
+      'search': ({ q }: { q: string }) => [{ type: 'chat' as const, peerId: 'f1', name: friend.name, text: `…${q}…`, at: 1 }],
+      'chat.view': () => ({ ok: true as const }),
+      'chat.get': () => [{ id: 'x1', from: 'me' as const, text: 'hello there', at: 1, status: 'read' as const }],
+      'chat.read': () => lanState,
+      'notes.get': () => [],
+      'react': (input: unknown) => {
+        calls.push(input)
+        return { ok: true as const }
+      }
+    }
+  })
+  const view = await mount(panel, { host })
+  assert.ok(view.findAll({ text: /Focusing/ }).length > 0, 'focus shown on the chat row')
+  assert.ok(view.find({ text: '⏳ 1 queued' }))
+  assert.ok(view.find({ text: 'Heading "Team rooms"' }) || view.summary().some((l) => l.includes('Team rooms')))
+  assert.ok(view.findAll({ text: /Hosted by Asha/ }).length > 0)
+
+
+
+  await view.press({ text: 'Open chat' })
+  assert.ok(view.findAll({ text: /✓✓ read/ }).length > 0, view.summary().join('\n'))
+  await view.press({ label: 'Message actions' })
+  await view.press({ text: '😀 React' })
+  await view.press({ text: '👍' })
+  assert.deepEqual(calls, [{ peerId: 'f1', id: 'x1', emoji: '👍' }])
+  assert.ok(view.find({ text: 'Edit' }))
+  await view.press({ label: 'Back to chats' })
+  await view.type({ label: 'Search chats, handoffs, notes and rooms' }, 'refund')
+  assert.ok(view.findAll({ text: /…refund…/ }).length > 0, view.summary().join('\n'))
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+
+  const board = await mount(panel, { host, persisted: { plugin: { tab: 'board' } } })
+  assert.ok(board.find({ text: 'Ship refunds' }), board.summary().join('\n'))
+  assert.ok(board.find({ text: '🔧 In progress' }))
+  assert.ok(board.find({ text: '📋 Board (1)' }) || board.summary().some((l) => l.includes('Board (1)')))
+  await board.unmount()
 })
