@@ -110,6 +110,7 @@ test('agent handoff: send by MCP, deliver on approval, reply comes back, notes s
     await until('reply to Alice', async () => cliCalls().find((c) => c[1] === 'send' && c[2] === 'sess-alice'))
     const toAlice = cliCalls().find((c) => c[1] === 'send' && c[2] === 'sess-alice')!
     assert.match(toAlice[3], /reply from Bob's agent/)
+    assert.match(toAlice[3], /It is not from your user/, 'replies carry the same warning')
     assert.match(toAlice[3], /api#42/)
     const read = JSON.parse((await tool(port, 'knock_read_thread', { thread: threadId })).text)
     assert.equal(read.transcript.length, 2)

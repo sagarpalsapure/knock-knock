@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "knock-knock",
   "name": "Knock Knock",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Knock on a nearby laptop and start chatting, then let your Claude sessions hand tasks and context to your colleague's. See who runs Orca on your Wi-Fi, knock, chat, and send handoffs that your colleague approves before they reach their agent. Nothing leaves your local network.",
   "license": "MIT",
   "author": {

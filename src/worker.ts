@@ -1,28 +1,57 @@
 // Knock Knock worker. Orca keeps it running while the plugin is enabled (it owns a status bar
 // item), so this laptop stays discoverable and can receive messages with the panel closed.
-// Peers seen on the network live in memory; links (connections) and chats live in storage.
+//
+// Trust model:
+// - Beacons and /hello are unauthenticated hints. They can introduce a new peer, but never change
+//   a linked peer's address, name or state.
+// - A knock is an X25519 key exchange (src/secure.ts). After it, every request between the two
+//   laptops is signed with the derived link key and every answer is signed back. The key is
+//   never sent.
+// - A linked peer's address changes only after the new address answers a signed challenge
+//   (/verify), or when a correctly signed request arrives from it.
 import { randomBytes, randomUUID } from 'node:crypto'
 import { hostname, userInfo } from 'node:os'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { setupHandoffs } from './handoffs'
-import { isLocalNetwork, lanAddresses, LanNode, PEER_TTL_MS, PREFERRED_HTTP_PORT, postJson, type PeerSeen } from './lan'
+import {
+  isLocalNetwork,
+  lanAddresses,
+  LanNode,
+  PEER_TTL_MS,
+  PeerError,
+  PREFERRED_HTTP_PORT,
+  PROTOCOL,
+  postJson,
+  postJsonRaw,
+  signedPost,
+  SignedReply,
+  type PeerSeen,
+  type SignedFrom,
+  type Signer
+} from './lan'
+import { deriveLinkKey, isPublicKey, newKeyPair, NonceCache, pairingCode, verifyRequest, verifyResponse } from './secure'
 
 type StoredLink = {
+  v: 2
   peerId: string
   name: string
   state: LinkState
-  token: string
   ip: string
   port: number
   since: number
   unread: number
-  /** The token this side offered when it pressed Connect, to recognise a crossing request. */
-  offered?: string
+  /** Link key (hex), known once both public keys are: incoming and connected links. */
+  key?: string
+  myPub?: string
+  /** Kept only while our knock waits for an answer. */
+  myPriv?: string
+  theirPub?: string
 }
 
 const MAX_MESSAGES = 300
 const MAX_TEXT = 8000
 const STATUS_ID = 'knock-knock-status'
+const VERIFY_EVERY_MS = 15000
 /** Everything to stop on deactivate (tests run two workers in one process). */
 const cleanups = new Set<() => unknown>()
 
@@ -32,6 +61,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   let selfId = ''
   let displayName = ''
   let viewing: string | null = null
+  let notice: string | null = null
+  const nonces = new NonceCache()
+  const lastVerify = new Map<string, number>()
+  const lastWarning = new Map<string, number>()
   const host = hostname().replace(/\.local$/, '')
 
   const defaultName = () => {
@@ -51,7 +84,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   // ---- storage -------------------------------------------------------------------------
-  const saveLinks = () => orca.storage.set('links', links as unknown as never)
+  const saveLinks = () => orca.storage.set('links', JSON.parse(JSON.stringify(links)) as never)
   const chatKey = (peerId: string) => `chat:${peerId}`
   async function readChat(peerId: string): Promise<ChatMessage[]> {
     const v = await orca.storage.get(chatKey(peerId))
@@ -73,21 +106,28 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
   function state(): LanState {
     const peerList = [...peers.values()]
-      .map((p) => ({ ...p, online: isOnline(p) }))
+      .map((p) => {
+        const l = links[p.id]
+        // A linked peer always shows the name and address it proved, never a beacon's.
+        return l
+          ? { ...p, name: l.name, ip: l.ip, port: l.port, online: isOnline(p), outdated: false }
+          : { ...p, online: isOnline(p), outdated: (p.v ?? 0) < PROTOCOL }
+      })
       .filter((p) => p.online || links[p.id])
       .sort((a, b) => a.name.localeCompare(b.name))
-    const linkList = Object.values(links)
+    const linkList: LanLink[] = Object.values(links)
       .map((l) => ({
         peerId: l.peerId,
-        name: peers.get(l.peerId)?.name ?? l.name,
+        name: l.name,
         state: l.state,
         since: l.since,
         unread: l.unread,
-        online: isOnline(peers.get(l.peerId))
+        online: isOnline(peers.get(l.peerId)),
+        code: l.key ? pairingCode(l.key) : null
       }))
       .sort((a, b) => b.since - a.since)
     return {
-      me: { id: selfId, name: me().name, ips: lanAddresses().map((a) => a.ip), port: node.port, error: node.error },
+      me: { id: selfId, name: me().name, ips: lanAddresses().map((a) => a.ip), port: node.port, error: node.error, notice },
       peers: peerList,
       links: linkList
     }
@@ -96,7 +136,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   let lastStatus = ''
   function changed() {
     const s = state()
-    orca.panels.post('state.changed', s)
+    orca.panels.post('state.changed', JSON.parse(JSON.stringify(s)))
     const nearby = s.peers.filter((p) => p.online).length
     const unread = s.links.reduce((n, l) => n + l.unread, 0)
     const incoming = s.links.filter((l) => l.state === 'incoming').length
@@ -121,15 +161,30 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   // ---- peers ----------------------------------------------------------------------------
+  const from = () => ({ ...me(), port: node.port, v: PROTOCOL })
+
+  function signer(l: StoredLink, withPub = false): Signer {
+    if (!l.key || !node.port) throw new Error('Not connected to that Orca.')
+    return { key: l.key, from: selfId, to: l.peerId, port: node.port, name: me().name, pub: withPub ? l.myPub : undefined }
+  }
+
+  /** Beacons and /hello: hints only. */
   function sawPeer(p: PeerSeen) {
+    if (p.id === selfId) return
     const prev = peers.get(p.id)
     const wasOnline = isOnline(prev)
-    peers.set(p.id, { ...p, lastSeen: Date.now(), online: true })
     const link = links[p.id]
-    if (link && (link.ip !== p.ip || link.port !== p.port || link.name !== p.name)) {
-      Object.assign(link, { ip: p.ip, port: p.port, name: p.name })
-      void saveLinks()
+    if (link) {
+      if (p.ip === link.ip && p.port === link.port) {
+        peers.set(p.id, { id: p.id, name: link.name, host: prev?.host ?? p.host, ip: link.ip, port: link.port, v: p.v, lastSeen: Date.now(), online: true })
+        if (!wasOnline) changed()
+      } else if (link.state === 'connected') {
+        // Somebody using this id at another address: believe it only if it can prove the key.
+        void verifyAddress(p.id, p.ip, p.port)
+      }
+      return
     }
+    peers.set(p.id, { ...p, lastSeen: Date.now(), online: true })
     if (!wasOnline) {
       // Introduce ourselves over HTTP: Wi-Fi often passes broadcasts one way only, so the side
       // that heard a beacon makes sure the other side learns about it too.
@@ -138,15 +193,57 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!wasOnline || prev?.name !== p.name) changed()
   }
 
-  function address(peerId: string): { ip: string; port: number } {
-    const p = peers.get(peerId)
-    if (p) return { ip: p.ip, port: p.port }
+  /** A signed request or answer proved this peer is at this address. */
+  function proven(peerId: string, ip: string, port: number, name?: string) {
     const l = links[peerId]
-    if (l) return { ip: l.ip, port: l.port }
-    throw new Error('That Orca is not on the network right now.')
+    if (!l) return
+    const moved = l.ip !== ip || l.port !== port
+    const renamed = !!name && name !== l.name
+    if (moved || renamed) {
+      Object.assign(l, { ip, port }, renamed ? { name } : {})
+      void saveLinks()
+    }
+    const prev = peers.get(peerId)
+    peers.set(peerId, { id: peerId, name: l.name, host: prev?.host ?? '', ip, port, v: PROTOCOL, lastSeen: Date.now(), online: true })
+    if (moved || renamed || !isOnline(prev)) changed()
   }
 
-  const from = () => ({ ...me(), port: node.port })
+  async function verifyAddress(peerId: string, ip: string, port: number) {
+    const l = links[peerId]
+    if (!l || l.state !== 'connected' || !l.key || !isLocalNetwork(ip)) return
+    const now = Date.now()
+    if (now - (lastVerify.get(peerId) ?? 0) < VERIFY_EVERY_MS) return
+    lastVerify.set(peerId, now)
+    try {
+      const res = await signedPost(ip, port, '/verify', { challenge: randomBytes(16).toString('hex') }, signer(l), 3000)
+      if (res.id !== peerId) return
+      proven(peerId, ip, port, typeof res.name === 'string' ? res.name.slice(0, 80) : undefined)
+      log(`${l.name} moved to ${ip}:${port} (verified)`)
+    } catch {
+      warnImpersonation(peerId, ip)
+    }
+  }
+
+  function warnImpersonation(peerId: string, ip: string) {
+    const l = links[peerId]
+    if (!l) return
+    const now = Date.now()
+    if (now - (lastWarning.get(peerId) ?? 0) < 60000) return
+    lastWarning.set(peerId, now)
+    log(`ignored ${ip} claiming to be ${l.name}`)
+    notify(
+      `Ignored a device claiming to be ${l.name}`,
+      `${ip} used ${l.name}'s id but couldn't prove it. If ${l.name} reinstalled Knock Knock, remove the connection and knock again.`
+    )
+  }
+
+  function address(peerId: string): { ip: string; port: number } {
+    const l = links[peerId]
+    if (l) return { ip: l.ip, port: l.port }
+    const p = peers.get(peerId)
+    if (p) return { ip: p.ip, port: p.port }
+    throw new Error('That Orca is not on the network right now.')
+  }
 
   function fromBody(body: Record<string, unknown>, ip: string): PeerSeen {
     const f = body.from as Record<string, unknown> | undefined
@@ -158,33 +255,56 @@ export default function activate(orca: OrcaWorkerApi): void {
       name: String(f.name ?? 'Orca').slice(0, 80),
       host: String(f.host ?? '').slice(0, 80),
       ip,
-      port: f.port as number
+      port: f.port as number,
+      v: Number(f.v) || 0
     }
-  }
-
-  function tokenOk(peerId: string, body: Record<string, unknown>, states: LinkState[]) {
-    const l = links[peerId]
-    return !!l && states.includes(l.state) && typeof body.token === 'string' && body.token === l.token
   }
 
   // ---- network --------------------------------------------------------------------------
   const node = new LanNode(me, sawPeer, log)
   cleanups.add(() => node.stop())
 
+  node.setAuthenticator(({ method, path, ip, signed, raw }) => {
+    if (!selfId || signed.to !== selfId) return null
+    const l = links[signed.from]
+    if (!l) return null
+    let key = l.key
+    if (!key && l.state === 'outgoing' && (path === '/accept' || path === '/decline')) {
+      // Finishing our knock: the answer carries their public key and must come from where we knocked.
+      if (!l.myPriv || !l.myPub || !isPublicKey(signed.pub) || ip !== l.ip) return null
+      key = deriveLinkKey(l.myPriv, signed.pub, selfId, l.peerId, l.myPub)
+    }
+    if (!key || !verifyRequest(key, method, path, signed, raw)) return null
+    if (!nonces.use(signed.from, signed.nonce, signed.ts)) return null
+    return key
+  })
+
+  /** Signed and from a connected peer: the only way anything acts for a linked peer. */
+  function connectedOnly(f: SignedFrom): StoredLink {
+    const l = links[f.peerId]
+    if (!l || l.state !== 'connected') throw new Error('not_connected')
+    proven(f.peerId, f.ip, f.port, f.name)
+    return l
+  }
+
   const envMcp = process.env.KNOCK_MCP_PORT
   const handoffs = setupHandoffs({
     orca,
-    node,
     connected: () =>
       Object.values(links)
         .filter((l) => l.state === 'connected')
-        .map((l) => ({ peerId: l.peerId, name: peers.get(l.peerId)?.name ?? l.name, online: isOnline(peers.get(l.peerId)) })),
-    address,
-    token: (peerId) => (links[peerId]?.state === 'connected' ? links[peerId].token : null),
-    from,
-    fromBody,
-    tokenOk: (peerId, body) => tokenOk(peerId, body, ['connected']),
-    peerName: (peerId) => peers.get(peerId)?.name ?? links[peerId]?.name ?? '',
+        .map((l) => ({ peerId: l.peerId, name: l.name, online: isOnline(peers.get(l.peerId)) })),
+    send: (peerId, path, body, timeoutMs) => {
+      const l = links[peerId]
+      if (!l || l.state !== 'connected') throw new Error('Not connected to that colleague.')
+      return signedPost(l.ip, l.port, path, body, signer(l), timeoutMs)
+    },
+    handleSigned: (path, fn) =>
+      node.handleSigned(path, async (body, f) => {
+        connectedOnly(f)
+        return fn(body, f.peerId)
+      }),
+    peerName: (peerId) => links[peerId]?.name ?? peers.get(peerId)?.name ?? '',
     me,
     notify,
     log,
@@ -198,92 +318,114 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { ok: true, from: from() }
   })
 
+  // The knock: unsigned by nature. It may create a request, or finish a crossing knock that
+  // came from the address we knocked, but never touches an existing connection.
   node.handle('/connect', async (body, { ip }) => {
     const p = fromBody(body, ip)
-    const token = body.token
-    if (typeof token !== 'string' || token.length < 16 || token.length > 128) throw new Error('bad_token')
-    sawPeer(p)
-    const existing = links[p.id]
-    if (
-      existing?.state === 'connected' &&
-      existing.offered &&
-      (existing.offered < token ? existing.offered : token) === existing.token
-    ) {
-      // The other half of a simultaneous Connect that already settled here.
-      return { ok: true, status: 'connected', token: existing.token }
+    const pub = body.pub
+    const nonce = body.nonce
+    if (p.id === selfId || !isPublicKey(pub) || typeof nonce !== 'string' || !/^[0-9a-f]{32}$/.test(nonce)) {
+      throw new Error('bad_knock')
     }
-    if (existing?.state === 'outgoing') {
-      // Both sides pressed Connect: settle on one token deterministically and connect.
-      const final = existing.token < token ? existing.token : token
-      links[p.id] = { ...existing, state: 'connected', token: final, ip, port: p.port, name: p.name, since: Date.now() }
+    const l = links[p.id]
+    if (l?.state === 'connected') {
+      if (l.key && l.myPub && l.theirPub === pub) {
+        // The other half of a crossing knock that already settled here.
+        return new SignedReply({ ok: true, status: 'connected', pub: l.myPub }, l.key, nonce)
+      }
+      warnImpersonation(p.id, ip)
+      throw new Error('already_connected')
+    }
+    if (l?.state === 'outgoing') {
+      // Both pressed Knock. Accept their key only from the address we knocked.
+      if (ip !== l.ip || p.port !== l.port || !l.myPriv || !l.myPub) throw new Error('busy')
+      const key = deriveLinkKey(l.myPriv, pub, selfId, p.id, l.myPub)
+      Object.assign(l, { state: 'connected', key, theirPub: pub, since: Date.now() })
+      delete l.myPriv
       await saveLinks()
-      changed()
-      notify(`Connected to ${p.name}`)
-      return { ok: true, status: 'connected', token: final }
+      proven(p.id, ip, p.port)
+      notify(`Connected to ${l.name}`, `Check the code ${pairingCode(key)} matches on their screen.`)
+      return new SignedReply({ ok: true, status: 'connected', pub: l.myPub }, key, nonce)
     }
+    if (l?.state === 'incoming' && (l.ip !== ip || l.port !== p.port)) throw new Error('busy')
+    const kp = newKeyPair()
     links[p.id] = {
+      v: 2,
       peerId: p.id,
       name: p.name,
       state: 'incoming',
-      token,
       ip,
       port: p.port,
       since: Date.now(),
-      unread: existing?.unread ?? 0
+      unread: l?.unread ?? 0,
+      key: deriveLinkKey(kp.priv, pub, selfId, p.id, kp.pub),
+      myPub: kp.pub,
+      theirPub: pub
     }
     await saveLinks()
+    peers.set(p.id, { ...p, lastSeen: Date.now(), online: true })
     changed()
     notify(`Knock knock! ${p.name} is knocking`, 'Open the Knock Knock panel to accept or decline.')
     return { ok: true, status: 'pending' }
   })
 
-  node.handle('/accept', async (body, { ip }) => {
+  /** The knocker gives up before an answer. Only from the knock's own address and key. */
+  node.handle('/cancel', async (body, { ip }) => {
     const p = fromBody(body, ip)
-    if (!tokenOk(p.id, body, ['outgoing', 'connected'])) throw new Error('no_request')
-    Object.assign(links[p.id], { state: 'connected', ip, port: p.port, name: p.name, since: Date.now() })
-    await saveLinks()
-    changed()
-    notify(`${p.name} let you in`, 'You can start chatting.')
-    return { ok: true }
-  })
-
-  node.handle('/decline', async (body, { ip }) => {
-    const p = fromBody(body, ip)
-    if (!tokenOk(p.id, body, ['outgoing'])) throw new Error('no_request')
+    const l = links[p.id]
+    if (!l || l.state !== 'incoming' || l.theirPub !== body.pub || l.ip !== ip) throw new Error('no_knock')
     delete links[p.id]
     await saveLinks()
     changed()
-    notify(`${p.name} declined your knock`)
     return { ok: true }
   })
 
-  node.handle('/disconnect', async (body, { ip }) => {
-    const p = fromBody(body, ip)
-    if (!tokenOk(p.id, body, ['outgoing', 'incoming', 'connected'])) throw new Error('not_linked')
-    delete links[p.id]
+  node.handleSigned('/accept', async (_body, f) => {
+    const l = links[f.peerId]
+    if (!l || l.state !== 'outgoing' || !l.myPriv || !l.myPub || !f.pub) throw new Error('no_knock')
+    const key = deriveLinkKey(l.myPriv, f.pub, selfId, l.peerId, l.myPub)
+    Object.assign(l, { state: 'connected', key, theirPub: f.pub, since: Date.now() })
+    delete l.myPriv
     await saveLinks()
-    await handoffs.peerRemoved(p.id)
+    proven(f.peerId, f.ip, f.port, f.name)
+    notify(`${l.name} let you in`, `Check the code ${pairingCode(key)} matches on their screen.`)
+    return { ok: true }
+  })
+
+  node.handleSigned('/decline', async (_body, f) => {
+    const l = links[f.peerId]
+    if (!l || l.state !== 'outgoing') throw new Error('no_knock')
+    delete links[f.peerId]
+    await saveLinks()
+    changed()
+    notify(`${l.name} declined your knock`)
+    return { ok: true }
+  })
+
+  node.handleSigned('/disconnect', async (_body, f) => {
+    connectedOnly(f)
+    delete links[f.peerId]
+    await saveLinks()
+    await handoffs.peerRemoved(f.peerId)
     changed()
     return { ok: true }
   })
 
-  node.handle('/message', async (body, { ip }) => {
-    const p = fromBody(body, ip)
-    if (!tokenOk(p.id, body, ['connected'])) throw new Error('not_connected')
+  node.handleSigned('/verify', async (_body, f) => {
+    connectedOnly(f)
+    return { ok: true, id: selfId, name: me().name }
+  })
+
+  node.handleSigned('/message', async (body, f) => {
+    const l = connectedOnly(f)
     const m = body.message as Record<string, unknown> | undefined
     if (!m || typeof m.id !== 'string' || typeof m.text !== 'string' || !m.text.trim()) throw new Error('bad_message')
-    const message: ChatMessage = {
-      id: m.id.slice(0, 64),
-      from: 'them',
-      text: m.text.slice(0, MAX_TEXT),
-      at: Date.now()
-    }
-    sawPeer(p)
-    await appendChat(p.id, message)
-    if (viewing !== p.id) {
-      links[p.id].unread += 1
+    const message: ChatMessage = { id: m.id.slice(0, 64), from: 'them', text: m.text.slice(0, MAX_TEXT), at: Date.now() }
+    await appendChat(f.peerId, message)
+    if (viewing !== f.peerId) {
+      l.unread += 1
       await saveLinks()
-      notify(p.name, message.text.length > 140 ? `${message.text.slice(0, 140)}…` : message.text)
+      notify(l.name, message.text.length > 140 ? `${message.text.slice(0, 140)}…` : message.text)
     }
     changed()
     return { ok: true }
@@ -291,34 +433,46 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   // ---- panel requests -------------------------------------------------------------------
   async function connectTo(peerId: string): Promise<LanState> {
-    const { ip, port } = address(peerId)
-    const peer = peers.get(peerId)
     const existing = links[peerId]
     if (existing?.state === 'connected') return state()
     if (existing?.state === 'incoming') return accept(peerId)
-    const token = randomBytes(24).toString('hex')
+    if (existing?.state === 'outgoing') return state()
+    const peer = peers.get(peerId)
+    if (peer && (peer.v ?? 0) < PROTOCOL) throw new Error(`${peer.name} needs to update Knock Knock to 0.3 or later first.`)
+    const { ip, port } = address(peerId)
+    const kp = newKeyPair()
+    const nonce = randomBytes(16).toString('hex')
     links[peerId] = {
+      v: 2,
       peerId,
-      name: peer?.name ?? existing?.name ?? 'Orca',
+      name: peer?.name ?? 'Orca',
       state: 'outgoing',
-      token,
-      offered: token,
       ip,
       port,
       since: Date.now(),
-      unread: existing?.unread ?? 0
+      unread: 0,
+      myPriv: kp.priv,
+      myPub: kp.pub
     }
     await saveLinks()
     changed()
     try {
-      const res = await postJson(ip, port, '/connect', { from: from(), token })
-      if (res.status === 'connected' && typeof res.token === 'string' && links[peerId]) {
-        links[peerId].state = 'connected'
-        links[peerId].token = res.token
-        await saveLinks()
+      const a = await postJsonRaw(ip, port, '/connect', { from: from(), pub: kp.pub, nonce })
+      if (a.json.status === 'connected') {
+        // They had knocked on us too: their answer must be signed with the key we now share.
+        const theirPub = a.json.pub
+        if (!isPublicKey(theirPub)) throw new Error('bad answer')
+        const key = deriveLinkKey(kp.priv, theirPub, selfId, peerId, kp.pub)
+        if (!verifyResponse(key, '/connect', nonce, a.status, a.text, a.headers['x-kk-sig'])) throw new Error('bad_response_signature')
+        const l = links[peerId]
+        if (l?.state === 'outgoing') {
+          Object.assign(l, { state: 'connected', key, theirPub, since: Date.now() })
+          delete l.myPriv
+          await saveLinks()
+        }
       }
     } catch (e) {
-      delete links[peerId]
+      if (links[peerId]?.state === 'outgoing') delete links[peerId]
       await saveLinks()
       changed()
       throw new Error(`Could not reach ${peer?.name ?? 'that Orca'}: ${(e as Error).message}`)
@@ -329,25 +483,31 @@ export default function activate(orca: OrcaWorkerApi): void {
   async function accept(peerId: string): Promise<LanState> {
     const l = links[peerId]
     if (!l || l.state !== 'incoming') return state()
-    await postJson(l.ip, l.port, '/accept', { from: from(), token: l.token })
+    await signedPost(l.ip, l.port, '/accept', {}, signer(l, true))
     l.state = 'connected'
     l.since = Date.now()
     await saveLinks()
     return changed()
   }
 
-  async function dropLink(peerId: string, path: '/decline' | '/disconnect'): Promise<LanState> {
+  async function dropLink(peerId: string): Promise<LanState> {
     const l = links[peerId]
     if (!l) return state()
     delete links[peerId]
     await saveLinks()
     await handoffs.peerRemoved(peerId)
     // Tell the other side, but don't fail if it is offline.
-    await postJson(l.ip, l.port, path, { from: from(), token: l.token }, 2500).catch(() => {})
+    const tell =
+      l.state === 'outgoing'
+        ? postJson(l.ip, l.port, '/cancel', { from: from(), pub: l.myPub }, 2500)
+        : l.state === 'incoming'
+          ? signedPost(l.ip, l.port, '/decline', {}, signer(l, true), 2500)
+          : signedPost(l.ip, l.port, '/disconnect', {}, signer(l), 2500)
+    await tell.catch(() => {})
     return changed()
   }
 
-  orca.panels.handle('state.get', async () => state())
+  orca.panels.handle('state.get', async () => JSON.parse(JSON.stringify(state())))
   orca.panels.handle('peers.refresh', async () => {
     node.beacon(true)
     await new Promise((r) => setTimeout(r, 600))
@@ -366,12 +526,18 @@ export default function activate(orca: OrcaWorkerApi): void {
     const f = res.from as Record<string, unknown> | undefined
     if (!f || typeof f.id !== 'string') throw new Error('That address did not answer like Knock Knock.')
     if (f.id === selfId) throw new Error('That is this laptop.')
-    sawPeer({ id: f.id, name: String(f.name ?? 'Orca'), host: String(f.host ?? ''), ip, port: Number(f.port) || port })
+    if (links[f.id]) throw new Error(`You already have a connection with ${links[f.id].name}.`)
+    sawPeer({ id: f.id, name: String(f.name ?? 'Orca'), host: String(f.host ?? ''), ip, port: Number(f.port) || port, v: Number(f.v) || 0 })
     return connectTo(f.id)
   })
   orca.panels.handle('link.accept', async ({ peerId }) => accept(peerId))
-  orca.panels.handle('link.decline', async ({ peerId }) => dropLink(peerId, '/decline'))
-  orca.panels.handle('link.disconnect', async ({ peerId }) => dropLink(peerId, '/disconnect'))
+  orca.panels.handle('link.decline', async ({ peerId }) => dropLink(peerId))
+  orca.panels.handle('link.disconnect', async ({ peerId }) => dropLink(peerId))
+  orca.panels.handle('notice.dismiss', async () => {
+    notice = null
+    await orca.storage.delete('notice')
+    return changed()
+  })
   orca.panels.handle('chat.get', async ({ peerId }) => readChat(peerId))
   orca.panels.handle('chat.view', async ({ peerId }) => {
     viewing = peerId
@@ -390,18 +556,17 @@ export default function activate(orca: OrcaWorkerApi): void {
     const clean = String(text).trim().slice(0, MAX_TEXT)
     if (!clean) return readChat(peerId)
     const message: ChatMessage = { id: randomUUID(), from: 'me', text: clean, at: Date.now() }
-    const { ip, port } = address(peerId)
     try {
-      await postJson(ip, port, '/message', { from: from(), token: l.token, message: { id: message.id, text: clean } })
+      await signedPost(l.ip, l.port, '/message', { message: { id: message.id, text: clean } }, signer(l))
     } catch (e) {
-      const msg = (e as Error).message
-      if (msg === 'not_connected') {
+      // Only a refusal signed with the link key may end the connection.
+      if (e instanceof PeerError && e.signed && e.message === 'not_connected') {
         delete links[peerId]
         await saveLinks()
         changed()
         throw new Error('They are no longer connected. Press Knock to ask again.')
       }
-      throw new Error(`Not delivered: ${msg}`)
+      throw new Error(`Not delivered: ${(e as Error).message}`)
     }
     return appendChat(peerId, message)
   })
@@ -423,7 +588,17 @@ export default function activate(orca: OrcaWorkerApi): void {
     selfId = typeof storedId === 'string' && storedId ? storedId : randomUUID()
     if (selfId !== storedId) await orca.storage.set('selfId', selfId)
     const storedLinks = await orca.storage.get('links')
-    links = storedLinks && typeof storedLinks === 'object' ? (storedLinks as unknown as Record<string, StoredLink>) : {}
+    const loaded = storedLinks && typeof storedLinks === 'object' ? (storedLinks as unknown as Record<string, StoredLink>) : {}
+    // Connections from before 0.3 used a shared token sent in every request: drop them.
+    const old = Object.values(loaded).filter((l) => l.v !== 2)
+    links = Object.fromEntries(Object.entries(loaded).filter(([, l]) => l.v === 2))
+    const storedNotice = await orca.storage.get('notice')
+    notice = typeof storedNotice === 'string' ? storedNotice : null
+    if (old.length) {
+      notice = `Knock Knock now protects connections with keys. Knock on ${old.map((l) => l.name).join(', ')} again (they need 0.3 too).`
+      await orca.storage.set('notice', notice)
+      await saveLinks()
+    }
     const n = await orca.settings.get('displayName').catch(() => undefined)
     displayName = typeof n === 'string' ? n.trim() : ''
     orca.settings.onDidChange(async ({ key }) => {
@@ -440,6 +615,16 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     await handoffs.start().catch((e) => log(`handoffs failed: ${(e as Error).message}`))
     changed()
+    // Tell connected peers where we are now (the port may have changed). The request is signed,
+    // so this is the proof they need to update our address; a beacon alone never is.
+    for (const l of Object.values(links)) {
+      if (l.state !== 'connected' || !node.port) continue
+      void signedPost(l.ip, l.port, '/verify', { hello: true }, signer(l), 3000)
+        .then((res) => {
+          if (res.id === l.peerId) proven(l.peerId, l.ip, l.port, typeof res.name === 'string' ? res.name.slice(0, 80) : undefined)
+        })
+        .catch(() => {})
+    }
     // Mark peers offline when their beacons stop.
     const sweep = setInterval(() => {
       let dirty = false

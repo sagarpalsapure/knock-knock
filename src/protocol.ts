@@ -11,6 +11,10 @@ declare global {
     port: number
     lastSeen: number
     online: boolean
+    /** Protocol version from its beacon. */
+    v?: number
+    /** Runs a Knock Knock too old to connect to (before 0.3). */
+    outdated?: boolean
   }
 
   type LinkState = 'outgoing' | 'incoming' | 'connected'
@@ -23,6 +27,8 @@ declare global {
     since: number
     unread: number
     online: boolean
+    /** Six digits both sides derive from the link key: equal codes mean nobody is in the middle. */
+    code: string | null
   }
 
   interface ChatMessage {
@@ -93,7 +99,7 @@ declare global {
   type HandoffTarget = { type: 'session'; sessionId: string } | { type: 'new'; worktreeId: string; agent?: string }
 
   interface LanState {
-    me: { id: string; name: string; ips: string[]; port: number | null; error: string | null }
+    me: { id: string; name: string; ips: string[]; port: number | null; error: string | null; notice: string | null }
     peers: LanPeer[]
     links: LanLink[]
   }
@@ -107,6 +113,7 @@ declare module 'orca' {
     'link.accept': { input: { peerId: string }; output: LanState }
     'link.decline': { input: { peerId: string }; output: LanState }
     'link.disconnect': { input: { peerId: string }; output: LanState }
+    'notice.dismiss': { output: LanState }
     'chat.get': { input: { peerId: string }; output: ChatMessage[] }
     'chat.send': { input: { peerId: string; text: string }; output: ChatMessage[] }
     'chat.read': { input: { peerId: string }; output: LanState }

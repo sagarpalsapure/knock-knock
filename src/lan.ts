@@ -6,12 +6,16 @@
 // hears a new peer answers it straight away, so two laptops find each other in about a second.
 // Messaging: each node runs a tiny HTTP server; the beacon carries its port. Every call is a
 // JSON POST, accepted only from private, link-local, loopback or Tailscale addresses.
+// Beacons and /hello are unauthenticated hints: they may introduce a new peer, but only signed
+// requests (src/secure.ts) can act for, or change anything about, a linked peer.
 import { createSocket, type Socket } from 'node:dgram'
 import { createServer, request, type IncomingMessage, type Server } from 'node:http'
 import { networkInterfaces } from 'node:os'
+import { parseSigned, signRequest, signResponse, verifyResponse, type ParsedSigned } from './secure'
 
 export const APP = 'knock-knock'
-export const PROTOCOL = 1
+/** 2: link keys and signed requests (v0.3). Peers below this can't be knocked. */
+export const PROTOCOL = 2
 export const DISCOVERY_PORT = 47821
 export const PREFERRED_HTTP_PORT = 47820
 export const BEACON_MS = 3000
@@ -31,9 +35,38 @@ export type Beacon = {
 
 export type Identity = { id: string; name: string; host: string }
 
-export type PeerSeen = { id: string; name: string; host: string; ip: string; port: number }
+export type PeerSeen = { id: string; name: string; host: string; ip: string; port: number; v?: number }
 
 export type Handler = (body: Record<string, unknown>, from: { ip: string }) => Promise<unknown>
+
+/** A verified request: who signed it, from where, and the key that checked it. */
+export type SignedFrom = { peerId: string; ip: string; port: number; name: string; pub: string | null }
+export type SignedHandler = (body: Record<string, unknown>, from: SignedFrom) => Promise<unknown>
+/** Returns the link key for a signed request, or null to refuse it (unknown peer, bad signature, replay). */
+export type Authenticator = (req: { method: string; path: string; ip: string; signed: ParsedSigned; raw: string }) => string | null
+
+/** An unsigned handler's answer that must still be signed (finishing a crossing knock). */
+export class SignedReply {
+  body: unknown
+  key: string
+  nonce: string
+  constructor(body: unknown, key: string, nonce: string) {
+    this.body = body
+    this.key = key
+    this.nonce = nonce
+  }
+}
+
+/** A failed call. `signed` is true only when the peer's refusal carried a valid signature. */
+export class PeerError extends Error {
+  status: number
+  signed: boolean
+  constructor(message: string, status: number, signed: boolean) {
+    super(message)
+    this.status = status
+    this.signed = signed
+  }
+}
 
 export function normaliseIp(ip: string | undefined): string {
   if (!ip) return ''
@@ -124,23 +157,18 @@ function readBody(req: IncomingMessage): Promise<string> {
   })
 }
 
-/** POST JSON to a peer's Knock Knock server. Rejects on network errors and non-2xx answers. */
-export function postJson(
-  ip: string,
-  port: number,
-  path: string,
-  body: unknown,
-  timeoutMs = 5000
-): Promise<Record<string, unknown>> {
+type RawAnswer = { status: number; text: string; json: Record<string, unknown>; headers: Record<string, string | string[] | undefined> }
+
+function post(ip: string, port: number, path: string, data: string, headers: Record<string, string>, timeoutMs: number): Promise<RawAnswer> {
   return new Promise((resolve, reject) => {
-    const data = Buffer.from(JSON.stringify(body))
+    const bytes = Buffer.from(data)
     const req = request(
       {
         host: ip,
         port,
         path,
         method: 'POST',
-        headers: { 'content-type': 'application/json', 'content-length': data.length },
+        headers: { 'content-type': 'application/json', 'content-length': bytes.length, ...headers },
         timeout: timeoutMs
       },
       (res) => {
@@ -152,17 +180,55 @@ export function postJson(
             } catch {
               // keep {}
             }
-            if ((res.statusCode ?? 500) >= 300) {
-              reject(new Error(String(json.error ?? `HTTP ${res.statusCode}`)))
-            } else resolve(json)
+            resolve({ status: res.statusCode ?? 500, text, json, headers: res.headers })
           })
           .catch(reject)
       }
     )
     req.on('timeout', () => req.destroy(new Error('timeout')))
     req.on('error', reject)
-    req.end(data)
+    req.end(bytes)
   })
+}
+
+/** POST JSON to a peer without signing (discovery and the knock itself). Rejects on non-2xx. */
+export async function postJson(ip: string, port: number, path: string, body: unknown, timeoutMs = 5000): Promise<Record<string, unknown>> {
+  const a = await post(ip, port, path, JSON.stringify(body), {}, timeoutMs)
+  if (a.status >= 300) throw new PeerError(String(a.json.error ?? `HTTP ${a.status}`), a.status, false)
+  return a.json
+}
+
+/** Like postJson, but also hands back the answer's signature header (for a crossing knock). */
+export async function postJsonRaw(ip: string, port: number, path: string, body: unknown, timeoutMs = 5000): Promise<RawAnswer> {
+  const a = await post(ip, port, path, JSON.stringify(body), {}, timeoutMs)
+  if (a.status >= 300) throw new PeerError(String(a.json.error ?? `HTTP ${a.status}`), a.status, false)
+  return a
+}
+
+export type Signer = { key: string; from: string; to: string; port: number; name: string; pub?: string }
+
+/** The address a signed request is bound to: the one the sender dialled. */
+export const destOf = (ip: string, port: number) => `${normaliseIp(ip)}:${port}`
+
+/**
+ * POST JSON signed with a link key; the answer must be signed back with the same key and this
+ * request's nonce, or the call fails. The key itself is never sent.
+ */
+export async function signedPost(
+  ip: string,
+  port: number,
+  path: string,
+  body: unknown,
+  signer: Signer,
+  timeoutMs = 5000
+): Promise<Record<string, unknown>> {
+  const data = JSON.stringify(body)
+  const headers = signRequest({ ...signer, dest: destOf(ip, port), method: 'POST', path, body: data })
+  const a = await post(ip, port, path, data, headers as unknown as Record<string, string>, timeoutMs)
+  const ok = verifyResponse(signer.key, path, headers['x-kk-nonce'], a.status, a.text, a.headers['x-kk-sig'])
+  if (a.status >= 300) throw new PeerError(String(a.json.error ?? `HTTP ${a.status}`), a.status, ok)
+  if (!ok) throw new PeerError('bad_response_signature', a.status, false)
+  return a.json
 }
 
 export class LanNode {
@@ -170,6 +236,8 @@ export class LanNode {
   private server: Server | null = null
   private timer: ReturnType<typeof setInterval> | null = null
   private handlers = new Map<string, Handler>()
+  private signedHandlers = new Map<string, SignedHandler>()
+  private auth: Authenticator = () => null
   port: number | null = null
   error: string | null = null
 
@@ -185,6 +253,15 @@ export class LanNode {
 
   handle(path: string, handler: Handler): void {
     this.handlers.set(path, handler)
+  }
+
+  /** A path that only answers requests signed with a link key; its answers are signed too. */
+  handleSigned(path: string, handler: SignedHandler): void {
+    this.signedHandlers.set(path, handler)
+  }
+
+  setAuthenticator(auth: Authenticator): void {
+    this.auth = auth
   }
 
   async start(): Promise<void> {
@@ -205,23 +282,49 @@ export class LanNode {
 
   private startHttp(): Promise<void> {
     const server = createServer(async (req, res) => {
+      let signKey: string | null = null
+      let signNonce = ''
+      const path = (req.url ?? '').split('?')[0]
       const send = (status: number, body: unknown) => {
-        res.writeHead(status, { 'content-type': 'application/json' })
-        res.end(JSON.stringify(body))
+        const text = JSON.stringify(body)
+        const headers: Record<string, string> = { 'content-type': 'application/json' }
+        if (signKey) headers['x-kk-sig'] = signResponse(signKey, path, signNonce, status, text)
+        res.writeHead(status, headers)
+        res.end(text)
       }
       const ip = normaliseIp(req.socket.remoteAddress)
       if (!isLocalNetwork(ip)) return send(403, { error: 'not_local_network' })
       if (req.method !== 'POST') return send(405, { error: 'post_only' })
-      const handler = this.handlers.get(req.url ?? '')
-      if (!handler) return send(404, { error: 'unknown_path' })
+      const handler = this.handlers.get(path)
+      const signedHandler = this.signedHandlers.get(path)
+      if (!handler && !signedHandler) return send(404, { error: 'unknown_path' })
       try {
         const text = await readBody(req)
+        let signedFrom: SignedFrom | null = null
+        if (signedHandler) {
+          const parsed = parseSigned(req.headers)
+          // Signed for this laptop at this address, not relayed from somewhere else.
+          if (parsed && parsed.dest !== destOf(req.socket.localAddress ?? '', this.port ?? 0)) {
+            return send(401, { error: 'wrong_destination' })
+          }
+          const key = parsed ? this.auth({ method: 'POST', path, ip, signed: parsed, raw: text }) : null
+          if (!parsed || !key) return send(401, { error: 'bad_signature' })
+          signKey = key
+          signNonce = parsed.nonce
+          signedFrom = { peerId: parsed.from, ip, port: parsed.port, name: parsed.name, pub: parsed.pub }
+        }
         const body = text ? JSON.parse(text) : {}
         if (!body || typeof body !== 'object') return send(400, { error: 'bad_json' })
-        send(200, (await handler(body, { ip })) ?? { ok: true })
+        const out = signedHandler ? await signedHandler(body, signedFrom!) : await handler!(body, { ip })
+        if (out instanceof SignedReply) {
+          signKey = out.key
+          signNonce = out.nonce
+          return send(200, out.body ?? { ok: true })
+        }
+        send(200, out ?? { ok: true })
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e)
-        send(msg === 'too_large' ? 413 : 400, { error: msg })
+        send(msg === 'too_large' ? 413 : msg.startsWith('Unexpected') ? 400 : 409, { error: msg })
       }
     })
     this.server = server
@@ -260,7 +363,7 @@ export class LanNode {
         const b = parseBeacon(buf)
         if (!b || b.id === this.identity().id) return
         if (!isLocalNetwork(rinfo.address)) return
-        this.onPeer({ id: b.id, name: b.name, host: b.host, ip: normaliseIp(rinfo.address), port: b.port })
+        this.onPeer({ id: b.id, name: b.name, host: b.host, ip: normaliseIp(rinfo.address), port: b.port, v: b.v })
         if (b.ask) this.sendBeacon(rinfo.address, false)
       })
       udp.bind(DISCOVERY_PORT, () => {

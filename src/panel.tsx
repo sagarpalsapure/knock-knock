@@ -96,10 +96,11 @@ export function setup(ctx: PanelContext): void {
   })
 }
 
-function stateBadge(link: LanLink | undefined, online: boolean) {
+function stateBadge(link: LanLink | undefined, online: boolean, outdated = false) {
   if (link?.state === 'connected') return <Badge tone="success">Connected</Badge>
   if (link?.state === 'outgoing') return <Badge tone="warning">Knocked</Badge>
   if (link?.state === 'incoming') return <Badge tone="accent">Knocking</Badge>
+  if (outdated) return <Badge tone="warning">Needs update</Badge>
   return online ? <Badge tone="neutral">Online</Badge> : <Badge tone="neutral">Offline</Badge>
 }
 
@@ -113,12 +114,18 @@ function PeerRow({ peer, link }: { peer: LanPeer; link: LanLink | undefined }) {
           <Text weight="semibold" truncate>
             {peer.name}
           </Text>
-          {stateBadge(link, peer.online)}
+          {stateBadge(link, peer.online, peer.outdated)}
         </Row>
         <Text muted size="xs" truncate>
           {peer.host ? `${peer.host} · ` : ''}
           {peer.ip}:{peer.port}
         </Text>
+        {link?.code ? <CodeLine code={link.code} state={link.state} /> : null}
+        {peer.outdated && !link ? (
+          <Text muted size="xs">
+            They need Knock Knock 0.3 or later before you can connect.
+          </Text>
+        ) : null}
         <Row gap="xs">
           {link?.state === 'connected' ? (
             <Button size="sm" icon="next" onPress={() => run('open', () => openChatWith(peer.id))}>
@@ -142,7 +149,7 @@ function PeerRow({ peer, link }: { peer: LanPeer; link: LanLink | undefined }) {
               size="sm"
               tone="accent"
               icon="link"
-              disabled={!peer.online || working}
+              disabled={!peer.online || working || peer.outdated}
               onPress={() => run(`connect:${peer.id}`, async () => set(lan, await plugin.request('peer.connect', { peerId: peer.id })))}
             >
               {working ? 'Knocking…' : 'Knock'}
@@ -151,6 +158,16 @@ function PeerRow({ peer, link }: { peer: LanPeer; link: LanLink | undefined }) {
         </Row>
       </Stack>
     </Box>
+  )
+}
+
+/** Both screens show the same code only if nobody sits between the two laptops. */
+function CodeLine({ code, state }: { code: string; state: LinkState }) {
+  return (
+    <Text muted size="xs">
+      {state === 'incoming' ? 'Before accepting, check' : 'Check'} code <Text weight="semibold">{code}</Text> matches on their
+      screen
+    </Text>
   )
 }
 
@@ -186,6 +203,18 @@ function Home({ s }: { s: LanState }) {
         </Callout>
       ) : null}
       <ErrorLine />
+      {s.me.notice ? (
+        <Callout tone="warning" icon="warning" title="Knock again">
+          <Stack gap="xs">
+            <Text size="sm">{s.me.notice}</Text>
+            <Row>
+              <Button size="xs" variant="ghost" onPress={() => run('notice', async () => set(lan, await plugin.request('notice.dismiss')))}>
+                Got it
+              </Button>
+            </Row>
+          </Stack>
+        </Callout>
+      ) : null}
 
       {incoming.length ? (
         <Callout tone="accent" icon="bell" title={incoming.length === 1 ? 'Someone is knocking' : `${incoming.length} people are knocking`}>
@@ -194,6 +223,7 @@ function Home({ s }: { s: LanState }) {
               <Row key={l.peerId} justify="between" align="center">
                 <Text size="sm" truncate>
                   {l.name}
+                  {l.code ? ` · code ${l.code}` : ''}
                 </Text>
                 <Row gap="xs">
                   <Button size="xs" tone="success" onPress={() => run(`accept:${l.peerId}`, async () => set(lan, await plugin.request('link.accept', { peerId: l.peerId })))}>
@@ -291,6 +321,7 @@ function Chat({ s, peerId }: { s: LanState; peerId: string }) {
         </Row>
         {stateBadge(link, !!peer?.online)}
       </Row>
+      {link?.code ? <CodeLine code={link.code} state={link.state} /> : null}
       <ErrorLine />
       <Box border radius="md" padding="sm" maxHeight={360} scroll="y" background="muted">
         {list.length ? (

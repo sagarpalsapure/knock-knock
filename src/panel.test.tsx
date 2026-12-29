@@ -2,7 +2,7 @@
 import { assert, mockHost, mount, test } from 'orca/testing'
 import * as panel from './panel'
 
-const me = { id: 'me', name: 'Dev (laptop)', ips: ['192.168.1.10'], port: 47820, error: null }
+const me = { id: 'me', name: 'Dev (laptop)', ips: ['192.168.1.10'], port: 47820, error: null, notice: null }
 const friend: LanPeer = { id: 'f1', name: 'Asha (air)', host: 'air', ip: '192.168.1.22', port: 47820, lastSeen: 1, online: true }
 
 function scripted() {
@@ -15,7 +15,7 @@ function scripted() {
       'peers.refresh': () => s,
       'peer.connect': ({ peerId }: { peerId: string }) => {
         calls.push(`connect:${peerId}`)
-        s = { ...s, links: [{ peerId, name: friend.name, state: 'outgoing', since: 1, unread: 0, online: true }] }
+        s = { ...s, links: [{ peerId, name: friend.name, state: 'outgoing', since: 1, unread: 0, online: true, code: '123 456' }] }
         return s
       },
       'link.accept': ({ peerId }: { peerId: string }) => {
@@ -50,7 +50,7 @@ test('lists nearby Orca and sends a connect request', async () => {
 
 test('shows an incoming request and accepts it, then chats', async () => {
   const w = scripted()
-  w.setState({ me, peers: [friend], links: [{ peerId: 'f1', name: friend.name, state: 'incoming', since: 1, unread: 0, online: true }] })
+  w.setState({ me, peers: [friend], links: [{ peerId: 'f1', name: friend.name, state: 'incoming', since: 1, unread: 0, online: true, code: '123 456' }] })
   const view = await mount(panel, { host: w.host })
   assert.ok(view.summary().some((line) => line.includes('Someone is knocking')), view.summary().join('\n'))
   await view.press(view.findAll({ text: 'Accept' })[0])
@@ -95,7 +95,7 @@ test('handoffs tab: a pending handoff is delivered to the chosen session', async
   const delivered: unknown[] = []
   const host = mockHost({
     requests: {
-      'state.get': () => ({ me, peers: [friend], links: [{ peerId: 'f1', name: friend.name, state: 'connected', since: 1, unread: 0, online: true }] }),
+      'state.get': () => ({ me, peers: [friend], links: [{ peerId: 'f1', name: friend.name, state: 'connected', since: 1, unread: 0, online: true, code: '123 456' }] }),
       'handoffs.get': () => hs,
       'handoffs.agents': () => ({
         agents: [{ sessionId: 's1', kind: 'chat', agent: 'claude', state: 'done', title: 'Payments API', workspace: 'api · main' }],

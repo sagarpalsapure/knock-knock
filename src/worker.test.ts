@@ -106,7 +106,7 @@ test('two Orca discover each other, connect after accept, and chat', async () =>
   }
 })
 
-test('both pressing Connect at once ends connected with one shared token', async () => {
+test('both pressing Knock at once ends connected with one shared key', async () => {
   const a = await mountWorker(main, { host: mockHost({ settings: { displayName: 'A' } }) })
   const b = await mountWorker(main, { host: mockHost({ settings: { displayName: 'B' } }) })
   try {
@@ -124,7 +124,10 @@ test('both pressing Connect at once ends connected with one shared token', async
       const sb = (await b.request('state.get')) as LanState
       return sa.links[0]?.state === 'connected' && sb.links[0]?.state === 'connected'
     })
-    await a.request('chat.send', { peerId: idb, text: 'same token?' })
+    const codeA = ((await a.request('state.get')) as LanState).links[0].code
+    const codeB = ((await b.request('state.get')) as LanState).links[0].code
+    assert.ok(codeA && codeA === codeB, `pairing codes ${codeA} / ${codeB}`)
+    await a.request('chat.send', { peerId: idb, text: 'same key?' })
     await until('B to receive', async () => ((await b.request('chat.get', { peerId: ida })) as ChatMessage[]).length === 1)
   } finally {
     await a.deactivate()
