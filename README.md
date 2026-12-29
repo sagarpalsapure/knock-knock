@@ -44,9 +44,24 @@ The worker keeps running while the plugin is enabled (it owns a status bar item)
 
 ## Install on a laptop
 
-1. `orca plugin install sagarpalsapure/knock-knock`. Orca shows the access it asks for and an approval code; run it again with `--approve <code>`. Or find it under Settings → Plugins once it's listed in the community catalog.
-2. The first time, macOS may ask to let Orca **find devices on your local network** and to **accept incoming connections**. Allow both. If you missed the prompt, go to System Settings → Privacy & Security → Local Network → Orca.
-3. Optional: set your display name under Settings → Plugins → Knock Knock.
+Needs Orca 1.4.276 or newer.
+
+1. In a terminal, run:
+   ```
+   orca plugin install sagarpalsapure/knock-knock
+   ```
+   Orca lists the access it asks for (its own storage, its own settings, notifications) and prints an approval code. Run the command again with `--approve <code>`. For v0.3.0 that is:
+   ```
+   orca plugin install sagarpalsapure/knock-knock --ref v0.3.0 --approve ap1-18df53864af59f4f585eca7ba64534a1
+   ```
+   If `orca` isn't found, use `/Applications/Orca.app/Contents/Resources/bin/orca`. Once it's in the community catalog, you can also install it from Settings → Plugins.
+2. If macOS asks whether Orca can **find devices on your local network** or **accept incoming connections**, click **Allow** for both. If you missed the prompt, go to System Settings → Privacy & Security → Local Network → Orca.
+3. Optional: set your name under Settings → Plugins → Knock Knock → Display name.
+4. Open the **Knock Knock** panel in the right sidebar. Colleagues on the same Wi-Fi show up within a few seconds. Press **Knock**, or accept theirs.
+5. Check that the six-digit code on your screen matches the one on theirs.
+6. To let your Claude sessions pass tasks to each other, start a new Claude session in Orca. It gets the `knock_*` tools.
+
+Everyone who wants to connect needs Knock Knock 0.3 or later.
 
 ## When peers don't show up
 
