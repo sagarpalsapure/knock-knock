@@ -31,6 +31,8 @@ declare global {
     code: string | null
     /** Both sides run 0.4+: bodies are encrypted, not just signed. */
     encrypted: boolean
+    /** Latest chat line, for the chat list. */
+    last?: { text: string; at: number; from: 'me' | 'them' } | null
   }
 
   /** A file sent or received. `path`: where it is on this laptop (null if unknown). */

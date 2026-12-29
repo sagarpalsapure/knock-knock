@@ -1,5 +1,6 @@
-// Knock Knock panel: who is nearby, knocks, a chat per colleague, and agent handoffs.
-// All networking happens in src/worker.ts; this file only renders and calls it.
+// Knock Knock panel. Home is a chat list (colleagues you're connected to, then people nearby to
+// knock on). Opening a colleague shows ONE conversation: messages, code, files and handoffs in a
+// single timeline, with a composer for each. All networking happens in src/worker.ts.
 import {
   atom,
   Badge,
@@ -20,9 +21,9 @@ import {
   Separator,
   set,
   Spinner,
+  Stack,
   Tab,
   Tabs,
-  Stack,
   Text,
   Textarea,
   update,
@@ -30,32 +31,36 @@ import {
 } from 'orca'
 import { busy, error, ErrorLine, message, run } from './shared'
 import {
-  ColleagueTools,
   FileLine,
+  GroupHandoff,
+  HandoffForm,
   handoffs,
-  HandoffsTab,
   HistoryTab,
   loadAgents,
   loadHistory,
   loadNotes,
   openThread,
   pendingCount,
+  PeerSettings,
+  ThreadCard,
   ThreadView,
   type Colleague
 } from './handoffs-panel'
 
 const lan = atom<LanState | null>(null)
-/** Open chat's peer id, or null for the home list. Keyed so a hot reload keeps it. */
+/** Open conversation's peer id, or null for the home list. Keyed so a hot reload keeps it. */
 const openChat = atom<string | null>('openChat', null)
 const messages = atom<ChatMessage[]>([])
 const draft = atom('draft', '')
-/** 'message' = plain message; otherwise the snippet's language. */
-const snippetLang = atom('snippetLang', 'message')
-const langOf = () => (read(snippetLang) === 'message' ? '' : read(snippetLang))
+/** What the composer sends: a message, a code snippet, or a handoff to their agent. */
+const mode = atom<'message' | 'code' | 'handoff'>('composeMode', 'message')
+const codeLang = atom('codeLang', 'typescript')
+const attachOpen = atom('attachOpen', false)
 const filePath = atom('filePath', '')
-const LANGS = ['text', 'typescript', 'javascript', 'python', 'sql', 'json', 'bash', 'go', 'java', 'kotlin', 'swift', 'rust', 'ruby', 'php', 'yaml', 'html', 'css', 'markdown', 'diff']
+const LANGS = ['typescript', 'javascript', 'python', 'sql', 'json', 'bash', 'go', 'java', 'kotlin', 'swift', 'rust', 'ruby', 'php', 'yaml', 'html', 'css', 'markdown', 'diff', 'text']
 const address = atom('address', '')
-const tab = atom('tab', 'people', { persist: 'plugin' })
+const tab = atom('tab', 'chats', { persist: 'plugin' })
+
 async function openChatWith(peerId: string): Promise<void> {
   set(openChat, peerId)
   set(messages, [])
@@ -63,6 +68,7 @@ async function openChatWith(peerId: string): Promise<void> {
   set(messages, await plugin.request('chat.get', { peerId }))
   set(lan, await plugin.request('chat.read', { peerId }))
   void loadNotes(peerId).catch(() => {})
+  if (pendingCount(read(handoffs), peerId)) void loadAgents()
 }
 
 async function closeChat(): Promise<void> {
@@ -73,9 +79,8 @@ async function closeChat(): Promise<void> {
 
 async function send(): Promise<void> {
   const peerId = read(openChat)
-  const text = read(draft).trim()
-  if (!peerId || !text) return
-  const language = langOf()
+  if (!peerId || !read(draft).trim()) return
+  const language = read(mode) === 'code' ? read(codeLang) : ''
   await run('send', async () => {
     set(messages, await plugin.request('chat.send', { peerId, text: read(draft), ...(language ? { language } : {}) }))
     set(draft, '')
@@ -84,11 +89,11 @@ async function send(): Promise<void> {
 
 async function sendFile(): Promise<void> {
   const peerId = read(openChat)
-  const path = read(filePath).trim()
-  if (!peerId || !path) return
+  if (!peerId || !read(filePath).trim()) return
   await run('file', async () => {
-    set(messages, await plugin.request('chat.sendFile', { peerId, path }, { timeoutMs: 120000 }))
+    set(messages, await plugin.request('chat.sendFile', { peerId, path: read(filePath) }, { timeoutMs: 120000 }))
     set(filePath, '')
+    set(attachOpen, false)
   })
 }
 
@@ -116,7 +121,7 @@ export function setup(ctx: PanelContext): void {
     .request('handoffs.get')
     .then((h) => {
       set(handoffs, h)
-      if (pendingCount(h) || read(tab) === 'handoffs') void loadAgents()
+      if (pendingCount(h)) void loadAgents()
     })
     .catch(() => {})
   void plugin
@@ -131,17 +136,56 @@ export function setup(ctx: PanelContext): void {
   })
 }
 
-function stateBadge(link: LanLink | undefined, online: boolean, outdated = false) {
-  if (link?.state === 'connected') return <Badge tone="success">Connected</Badge>
-  if (link?.state === 'outgoing') return <Badge tone="warning">Knocked</Badge>
-  if (link?.state === 'incoming') return <Badge tone="accent">Knocking</Badge>
-  if (outdated) return <Badge tone="warning">Needs update</Badge>
-  return online ? <Badge tone="neutral">Online</Badge> : <Badge tone="neutral">Offline</Badge>
+const acceptKnock = (peerId: string) => run(`accept:${peerId}`, async () => set(lan, await plugin.request('link.accept', { peerId })))
+const dropLink = (peerId: string) => run(`drop:${peerId}`, async () => set(lan, await plugin.request('link.disconnect', { peerId })))
+
+/** Both screens show the same code only if nobody sits between the two laptops. */
+function PairingCode({ code, state }: { code: string; state: LinkState }) {
+  return (
+    <Text muted size="xs">
+      {state === 'incoming' ? 'Before accepting, check' : 'Check'} code <Text weight="semibold">{code}</Text> matches on their screen
+    </Text>
+  )
 }
 
-function PeerRow({ peer, link }: { peer: LanPeer; link: LanLink | undefined }) {
-  const b = read(busy)
-  const working = b === `connect:${peer.id}`
+// ---- home: chat list + nearby -----------------------------------------------------------------
+
+function ChatRow({ l }: { l: LanLink }) {
+  const waiting = pendingCount(read(handoffs), l.peerId)
+  return (
+    <Box border={waiting || l.unread ? 'accent' : true} radius="md" padding="sm">
+      <Stack gap="xs">
+        <Row justify="between" align="center" gap="xs">
+          <Row gap="xs" align="center">
+            <Text weight="semibold" truncate>
+              {l.name}
+            </Text>
+            <Text size="xs" tone={l.online ? 'success' : undefined} muted={!l.online}>
+              {l.online ? '● online' : '○ offline'}
+            </Text>
+          </Row>
+          {l.last ? <RelativeTime at={l.last.at} muted /> : null}
+        </Row>
+        <Text muted size="sm" truncate>
+          {l.last ? `${l.last.from === 'me' ? 'You: ' : ''}${l.last.text}` : l.encrypted ? '🔒 Connected. Say hi.' : 'Connected. Say hi.'}
+        </Text>
+        <Row justify="between" align="center">
+          <Row gap="xs">
+            {waiting ? <Badge tone="accent">{waiting === 1 ? '1 handoff for you' : `${waiting} handoffs for you`}</Badge> : null}
+            {l.unread ? <Badge tone="accent">{`${l.unread} new`}</Badge> : null}
+            {!l.encrypted ? <Badge tone="warning">Not encrypted</Badge> : null}
+          </Row>
+          <Button size="sm" icon="next" onPress={() => run('open', () => openChatWith(l.peerId))}>
+            Open
+          </Button>
+        </Row>
+      </Stack>
+    </Box>
+  )
+}
+
+function NearbyRow({ peer, link }: { peer: LanPeer; link: LanLink | undefined }) {
+  const working = read(busy) === `connect:${peer.id}`
   return (
     <Box border radius="md" padding="sm">
       <Stack gap="xs">
@@ -149,39 +193,27 @@ function PeerRow({ peer, link }: { peer: LanPeer; link: LanLink | undefined }) {
           <Text weight="semibold" truncate>
             {peer.name}
           </Text>
-          {stateBadge(link, peer.online, peer.outdated)}
+          {link?.state === 'outgoing' ? (
+            <Badge tone="warning">Knocked</Badge>
+          ) : peer.outdated ? (
+            <Badge tone="warning">Needs update</Badge>
+          ) : (
+            <Badge tone="neutral">Online</Badge>
+          )}
         </Row>
         <Text muted size="xs" truncate>
           {peer.host ? `${peer.host} · ` : ''}
           {peer.ip}:{peer.port}
         </Text>
-        {link?.code ? <CodeLine code={link.code} state={link.state} /> : null}
-        {link?.state === 'connected' && !link.encrypted ? (
-          <Text muted size="xs">
-            Messages are signed but not encrypted until {peer.name} updates to Knock Knock 0.4.
-          </Text>
-        ) : null}
+        {link?.code ? <PairingCode code={link.code} state={link.state} /> : null}
         {peer.outdated && !link ? (
           <Text muted size="xs">
             They need Knock Knock 0.3 or later before you can connect.
           </Text>
         ) : null}
         <Row gap="xs">
-          {link?.state === 'connected' ? (
-            <Button size="sm" icon="next" onPress={() => run('open', () => openChatWith(peer.id))}>
-              {link.unread ? `Chat (${link.unread} new)` : 'Chat'}
-            </Button>
-          ) : link?.state === 'incoming' ? (
-            <>
-              <Button size="sm" tone="success" icon="check" onPress={() => run(`accept:${peer.id}`, async () => set(lan, await plugin.request('link.accept', { peerId: peer.id })))}>
-                Accept
-              </Button>
-              <Button size="sm" variant="outline" onPress={() => run(`decline:${peer.id}`, async () => set(lan, await plugin.request('link.decline', { peerId: peer.id })))}>
-                Decline
-              </Button>
-            </>
-          ) : link?.state === 'outgoing' ? (
-            <Button size="sm" variant="outline" onPress={() => run(`cancel:${peer.id}`, async () => set(lan, await plugin.request('link.disconnect', { peerId: peer.id })))}>
+          {link?.state === 'outgoing' ? (
+            <Button size="sm" variant="outline" onPress={() => dropLink(peer.id)}>
               Cancel knock
             </Button>
           ) : (
@@ -201,57 +233,36 @@ function PeerRow({ peer, link }: { peer: LanPeer; link: LanLink | undefined }) {
   )
 }
 
-/** Both screens show the same code only if nobody sits between the two laptops. */
-function SecurityBadge({ link }: { link: LanLink }) {
-  if (link.state !== 'connected') return null
-  return link.encrypted ? (
-    <Badge tone="success">🔒 Encrypted</Badge>
-  ) : (
-    <Badge tone="warning">Signed, not encrypted</Badge>
-  )
-}
-
-function CodeLine({ code, state }: { code: string; state: LinkState }) {
-  return (
-    <Text muted size="xs">
-      {state === 'incoming' ? 'Before accepting, check' : 'Check'} code <Text weight="semibold">{code}</Text> matches on their
-      screen
-    </Text>
-  )
-}
-
-function Home({ s }: { s: LanState }) {
-  const linkById = new Map(s.links.map((l) => [l.peerId, l]))
-  const online = s.peers.filter((p) => p.online)
+function Home({ s, colleagues }: { s: LanState; colleagues: Colleague[] }) {
+  const connected = s.links.filter((l) => l.state === 'connected')
   const incoming = s.links.filter((l) => l.state === 'incoming')
-  // Linked peers that dropped off the network still show, so you can see or end the link.
-  const offlineLinked = s.links.filter((l) => !s.peers.some((p) => p.id === l.peerId))
+  const h = read(handoffs)
+  // Most recent activity first: a waiting handoff, then the latest message.
+  const lastActivity = (l: LanLink) =>
+    Math.max(l.last?.at ?? 0, l.since, ...(h?.threads.filter((t) => t.peerId === l.peerId).map((t) => t.updatedAt) ?? []))
+  const chats = [...connected].sort((a, b) => pendingCount(h, b.peerId) - pendingCount(h, a.peerId) || lastActivity(b) - lastActivity(a))
+  const nearby = s.peers.filter((p) => p.online && !s.links.some((l) => l.peerId === p.id && l.state !== 'outgoing'))
   return (
     <Stack gap="md">
       <Row justify="between" align="center">
-        <Heading level={2}>Nearby Orca</Heading>
-        <Row gap="xs" align="center">
-          <Badge tone={online.length ? 'success' : 'neutral'}>{online.length} online</Badge>
-          <IconButton
-            icon="refresh"
-            label="Search again"
-            size="sm"
-            variant="ghost"
-            disabled={read(busy) === 'refresh'}
-            onPress={() => run('refresh', async () => set(lan, await plugin.request('peers.refresh')))}
-          />
-        </Row>
+        <Text muted size="xs">
+          You are <Text weight="medium">{s.me.name}</Text>
+          {s.me.ips.length ? ` · ${s.me.ips.join(', ')}:${s.me.port ?? '-'}` : ' · no network'}
+        </Text>
+        <IconButton
+          icon="refresh"
+          label="Search again"
+          size="sm"
+          variant="ghost"
+          disabled={read(busy) === 'refresh'}
+          onPress={() => run('refresh', async () => set(lan, await plugin.request('peers.refresh')))}
+        />
       </Row>
-      <Text muted size="xs">
-        You appear as <Text weight="medium">{s.me.name}</Text>
-        {s.me.ips.length ? ` · ${s.me.ips.join(', ')}:${s.me.port ?? '-'}` : ' · no network'}
-      </Text>
       {s.me.error ? (
         <Callout tone="warning" icon="warning" title="Network problem">
           <Text size="sm">{s.me.error}</Text>
         </Callout>
       ) : null}
-      <ErrorLine />
       {s.me.notice ? (
         <Callout tone="warning" icon="warning" title="Knock again">
           <Stack gap="xs">
@@ -264,64 +275,49 @@ function Home({ s }: { s: LanState }) {
           </Stack>
         </Callout>
       ) : null}
+      <ErrorLine />
 
-      {incoming.length ? (
-        <Callout tone="accent" icon="bell" title={incoming.length === 1 ? 'Someone is knocking' : `${incoming.length} people are knocking`}>
+      {incoming.map((l) => (
+        <Callout key={l.peerId} tone="accent" icon="bell" title={`${l.name} is knocking`}>
           <Stack gap="xs">
-            {incoming.map((l) => (
-              <Row key={l.peerId} justify="between" align="center">
-                <Text size="sm" truncate>
-                  {l.name}
-                  {l.code ? ` · code ${l.code}` : ''}
-                </Text>
-                <Row gap="xs">
-                  <Button size="xs" tone="success" onPress={() => run(`accept:${l.peerId}`, async () => set(lan, await plugin.request('link.accept', { peerId: l.peerId })))}>
-                    Accept
-                  </Button>
-                  <Button size="xs" variant="ghost" onPress={() => run(`decline:${l.peerId}`, async () => set(lan, await plugin.request('link.decline', { peerId: l.peerId })))}>
-                    Decline
-                  </Button>
-                </Row>
-              </Row>
-            ))}
+            {l.code ? <PairingCode code={l.code} state={l.state} /> : null}
+            <Row gap="xs">
+              <Button size="sm" tone="success" icon="check" onPress={() => acceptKnock(l.peerId)}>
+                Let them in
+              </Button>
+              <Button size="sm" variant="ghost" onPress={() => dropLink(l.peerId)}>
+                Decline
+              </Button>
+            </Row>
           </Stack>
         </Callout>
-      ) : null}
+      ))}
 
-      {s.peers.length ? (
-        <Stack gap="sm">
-          {s.peers.map((p) => (
-            <PeerRow key={p.id} peer={p} link={linkById.get(p.id)} />
-          ))}
-        </Stack>
-      ) : (
-        <EmptyState icon="search" title="Looking for other Orca…" description="Laptops on the same Wi-Fi with Knock Knock installed show up here within a few seconds.">
-          <Spinner label="Searching" labelHidden />
-        </EmptyState>
-      )}
-
-      {offlineLinked.length ? (
-        <Stack gap="xs">
-          <Text muted size="xs" weight="medium">
-            Offline connections
+      <Stack gap="sm">
+        <Heading level={2}>Chats</Heading>
+        {chats.length ? (
+          chats.map((l) => <ChatRow key={l.peerId} l={l} />)
+        ) : (
+          <Text muted size="sm">
+            No one yet. Knock on someone below; once they let you in, your chat with them shows here.
           </Text>
-          {offlineLinked.map((l) => (
-            <Row key={l.peerId} justify="between" align="center">
-              <Text size="sm" muted truncate>
-                {l.name}
-              </Text>
-              <Row gap="xs">
-                <Button size="xs" variant="ghost" onPress={() => run('open', () => openChatWith(l.peerId))}>
-                  History
-                </Button>
-                <Button size="xs" variant="ghost" tone="danger" onPress={() => run(`drop:${l.peerId}`, async () => set(lan, await plugin.request('link.disconnect', { peerId: l.peerId })))}>
-                  Remove
-                </Button>
-              </Row>
-            </Row>
-          ))}
-        </Stack>
-      ) : null}
+        )}
+        {colleagues.length > 1 ? <GroupHandoff colleagues={colleagues} /> : null}
+      </Stack>
+
+      <Stack gap="sm">
+        <Row justify="between" align="center">
+          <Heading level={3}>Nearby</Heading>
+          <Badge tone={nearby.length ? 'success' : 'neutral'}>{`${nearby.length} to knock on`}</Badge>
+        </Row>
+        {nearby.length ? (
+          nearby.map((p) => <NearbyRow key={p.id} peer={p} link={s.links.find((l) => l.peerId === p.id)} />)
+        ) : (
+          <EmptyState icon="search" title="Looking for other Orca…" description="Laptops on the same Wi-Fi with Knock Knock show up here within a few seconds.">
+            <Spinner label="Searching" labelHidden />
+          </EmptyState>
+        )}
+      </Stack>
 
       <Separator />
       <Collapsible title="Not showing up?" description="Connect by IP address instead">
@@ -345,9 +341,9 @@ function Home({ s }: { s: LanState }) {
             </Button>
           </Row>
           <Text muted size="xs">
-            Both laptops need Knock Knock enabled. Guest and office Wi-Fi often block devices from seeing each other
-            (client isolation); a phone hotspot or Tailscale works around it. macOS may ask once to allow incoming
-            connections for Orca: choose Allow.
+            Both laptops need Knock Knock enabled. Guest and office Wi-Fi often block devices from seeing each other (client
+            isolation); a phone hotspot or Tailscale works around it. macOS may ask once to allow incoming connections for Orca:
+            choose Allow.
           </Text>
         </Stack>
       </Collapsible>
@@ -355,110 +351,179 @@ function Home({ s }: { s: LanState }) {
   )
 }
 
-function Chat({ s, peerId }: { s: LanState; peerId: string }) {
-  const link = s.links.find((l) => l.peerId === peerId)
-  const peer = s.peers.find((p) => p.id === peerId)
-  const name = peer?.name ?? link?.name ?? 'Orca'
-  const list = read(messages)
-  const connected = link?.state === 'connected'
+// ---- one conversation -------------------------------------------------------------------------
+
+type Item = { at: number; key: string; msg?: ChatMessage; thread?: HandoffThread }
+
+function Bubble({ m, name }: { m: ChatMessage; name: string }) {
+  const mine = m.from === 'me'
   return (
-    <Stack gap="sm">
-      <Row justify="between" align="center">
-        <Row gap="xs" align="center">
-          <IconButton icon="collapse" label="Back" size="sm" variant="ghost" onPress={() => run('back', closeChat)} />
-          <Heading level={3}>{name}</Heading>
-        </Row>
-        {stateBadge(link, !!peer?.online)}
-      </Row>
-      <Row gap="xs" align="center">
-        {link ? <SecurityBadge link={link} /> : null}
-        {link?.code ? <CodeLine code={link.code} state={link.state} /> : null}
-      </Row>
-      <ErrorLine />
-      <Box border radius="md" padding="sm" maxHeight={360} scroll="y" background="muted">
-        {list.length ? (
-          <Stack gap="sm">
-            {list.map((m) => (
-              <Box key={m.id} direction="column" align={m.from === 'me' ? 'end' : 'start'}>
-                {m.code ? (
-                  <Box maxWidth="100%">
-                    <CodeView code={m.text} language={m.code.language} label={m.code.language} maxHeight="md" lineNumbers />
-                  </Box>
-                ) : m.file ? (
-                  <Box padding="sm" radius="md" background={m.from === 'me' ? 'accent' : 'card'} maxWidth="85%">
-                    <FileLine f={m.file} />
-                  </Box>
-                ) : (
-                  <Box padding="sm" radius="md" background={m.from === 'me' ? 'accent' : 'card'} maxWidth="85%">
-                    <Text size="sm">{m.text}</Text>
-                  </Box>
-                )}
-                <Text muted size="xs">
-                  {m.from === 'me' ? 'You' : name} · <RelativeTime at={m.at} muted />
-                </Text>
-              </Box>
-            ))}
-          </Stack>
-        ) : (
-          <Text muted size="sm">
-            No messages yet. Say hi.
-          </Text>
-        )}
-      </Box>
-      {connected ? (
-        <Stack gap="xs">
-          <Select
-            label="Send as"
-            labelHidden
-            options={[{ value: 'message', label: 'Message' }, ...LANGS.map((l) => ({ value: l, label: `Code snippet · ${l}` }))]}
-            value={read(snippetLang)}
-            onChange={(v) => set(snippetLang, v)}
-          />
-          <Textarea
-            label="Message"
-            labelHidden
-            rows={langOf() ? 8 : 3}
-            placeholder={langOf() ? 'Paste code, then press Send' : `Message ${name} (Enter to send)`}
-            value={read(draft)}
-            onChange={(v) => set(draft, v)}
-            onSubmit={langOf() ? undefined : () => void send()}
-          />
-          <Row justify="between" align="center">
-            <Button size="xs" variant="ghost" tone="danger" onPress={() => run('drop', async () => { set(lan, await plugin.request('link.disconnect', { peerId })); await closeChat() })}>
-              Disconnect
-            </Button>
-            <Button size="sm" icon="next" disabled={!read(draft).trim() || read(busy) === 'send'} onPress={() => void send()}>
-              Send
-            </Button>
-          </Row>
-        </Stack>
+    <Box direction="column" align={mine ? 'end' : 'start'}>
+      {m.code ? (
+        <Box maxWidth="100%">
+          <CodeView code={m.text} language={m.code.language} label={m.code.language} maxHeight="md" lineNumbers />
+        </Box>
       ) : (
-        <Text muted size="sm">
-          Not connected. Go back and press Knock to talk again.
-        </Text>
+        <Box padding="sm" radius="md" background={mine ? 'accent' : 'card'} maxWidth="85%">
+          {m.file ? <FileLine f={m.file} /> : <Text size="sm">{m.text}</Text>}
+        </Box>
       )}
-      {connected ? (
-        <Collapsible title="Send a file" description={link?.encrypted ? 'Up to 8 MB, encrypted on the way' : `${name} needs Knock Knock 0.4 for files`}>
+      <Text muted size="xs">
+        {mine ? 'You' : name} · <RelativeTime at={m.at} muted />
+      </Text>
+    </Box>
+  )
+}
+
+function Composer({ peerId, name, link }: { peerId: string; name: string; link: LanLink }) {
+  const m = read(mode)
+  return (
+    <Stack gap="xs">
+      <Row gap="xs" align="center">
+        <Button size="xs" variant={m === 'message' ? 'solid' : 'ghost'} onPress={() => set(mode, 'message')}>
+          Message
+        </Button>
+        <Button size="xs" variant={m === 'code' ? 'solid' : 'ghost'} icon="code" onPress={() => set(mode, 'code')}>
+          Code
+        </Button>
+        <Button size="xs" variant={m === 'handoff' ? 'solid' : 'ghost'} icon="agent" onPress={() => set(mode, 'handoff')}>
+          Handoff to their agent
+        </Button>
+        <Box grow />
+        <IconButton
+          icon="upload"
+          label={link.encrypted ? 'Send a file' : `${name} needs Knock Knock 0.4 for files`}
+          size="sm"
+          variant={read(attachOpen) ? 'solid' : 'ghost'}
+          disabled={!link.encrypted}
+          onPress={() => set(attachOpen, !read(attachOpen))}
+        />
+      </Row>
+      {read(attachOpen) ? (
+        <Stack gap="xs">
           <Row gap="xs" align="end">
             <Box grow>
               <Input
-                label="File path"
+                label="File to send"
                 placeholder="~/Desktop/report.pdf"
                 value={read(filePath)}
                 onChange={(v) => set(filePath, v)}
                 onSubmit={() => void sendFile()}
               />
             </Box>
-            <Button size="sm" icon="upload" disabled={!link?.encrypted || !read(filePath).trim() || read(busy) === 'file'} onPress={() => void sendFile()}>
-              {read(busy) === 'file' ? 'Sending…' : 'Send'}
+            <Button size="sm" icon="upload" disabled={!read(filePath).trim() || read(busy) === 'file'} onPress={() => void sendFile()}>
+              {read(busy) === 'file' ? 'Sending…' : 'Send file'}
             </Button>
           </Row>
           <Text muted size="xs">
-            Tip: in Finder, select the file and press ⌥⌘C to copy its path. It lands in their Downloads › Knock Knock folder.
+            In Finder, select the file and press ⌥⌘C to copy its path. Up to 8 MB; it lands in their Downloads › Knock Knock.
           </Text>
-        </Collapsible>
+        </Stack>
       ) : null}
-      {connected ? <ColleagueTools peerId={peerId} name={name} encrypted={!!link?.encrypted} /> : null}
+      {m === 'handoff' ? (
+        <Box border radius="md" padding="sm">
+          <Stack gap="xs">
+            <Text muted size="xs">
+              Goes to {name}'s agent once {name} approves it. It's marked as coming from your agent, never from them.
+            </Text>
+            <HandoffForm peerIds={[peerId]} blockedNames={link.encrypted ? [] : [name]} onSent={() => set(mode, 'message')} />
+          </Stack>
+        </Box>
+      ) : (
+        <Stack gap="xs">
+          {m === 'code' ? (
+            <Select label="Language" labelHidden options={LANGS.map((l) => ({ value: l, label: l }))} value={read(codeLang)} onChange={(v) => set(codeLang, v)} />
+          ) : null}
+          <Textarea
+            label="Message"
+            labelHidden
+            rows={m === 'code' ? 8 : 3}
+            placeholder={m === 'code' ? 'Paste code, then press Send' : `Message ${name} (Enter to send)`}
+            value={read(draft)}
+            onChange={(v) => set(draft, v)}
+            onSubmit={m === 'code' ? undefined : () => void send()}
+          />
+          <Row justify="end">
+            <Button size="sm" icon="next" disabled={!read(draft).trim() || read(busy) === 'send'} onPress={() => void send()}>
+              Send
+            </Button>
+          </Row>
+        </Stack>
+      )}
+    </Stack>
+  )
+}
+
+function Conversation({ s, peerId }: { s: LanState; peerId: string }) {
+  const link = s.links.find((l) => l.peerId === peerId)
+  const peer = s.peers.find((p) => p.id === peerId)
+  const name = link?.name ?? peer?.name ?? 'Orca'
+  const connected = link?.state === 'connected'
+  const threads = (read(handoffs)?.threads ?? []).filter((t) => t.peerId === peerId)
+  // One timeline: chat lines where they were said, handoffs where they were last active.
+  const items: Item[] = [
+    ...read(messages).map((m) => ({ at: m.at, key: `m:${m.id}`, msg: m })),
+    ...threads.map((t) => ({ at: t.updatedAt, key: `t:${t.id}`, thread: t }))
+  ].sort((a, b) => a.at - b.at)
+  const waiting = threads.filter((t) => t.status === 'pending')
+  return (
+    <Stack gap="sm">
+      <Row justify="between" align="center">
+        <Row gap="xs" align="center">
+          <IconButton icon="collapse" label="Back to chats" size="sm" variant="ghost" onPress={() => run('back', closeChat)} />
+          <Heading level={3}>{name}</Heading>
+        </Row>
+        <Row gap="xs">
+          {link?.online ? <Badge tone="success">online</Badge> : <Badge tone="neutral">offline</Badge>}
+          {connected ? link.encrypted ? <Badge tone="success">🔒 Encrypted</Badge> : <Badge tone="warning">Not encrypted</Badge> : null}
+        </Row>
+      </Row>
+      {link?.code ? <PairingCode code={link.code} state={link.state} /> : null}
+      {connected && !link.encrypted ? (
+        <Text muted size="xs">
+          Signed but readable on the network until {name} updates to Knock Knock 0.4.
+        </Text>
+      ) : null}
+      <ErrorLine />
+      {waiting.length ? (
+        <Callout tone="accent" icon="agent" title={waiting.length === 1 ? `1 handoff from ${name} needs you` : `${waiting.length} handoffs from ${name} need you`}>
+          <Text size="sm">Pick one of your sessions on the card below and press Deliver, or decline it.</Text>
+        </Callout>
+      ) : null}
+      <Box border radius="md" padding="sm" maxHeight={520} scroll="y" background="muted">
+        {items.length ? (
+          <Stack gap="sm">
+            {items.map((it) => (it.thread ? <ThreadCard key={it.key} t={it.thread} /> : <Bubble key={it.key} m={it.msg!} name={name} />))}
+          </Stack>
+        ) : (
+          <Text muted size="sm">
+            Nothing here yet. Say hi, share some code, or hand {name}'s agent a task.
+          </Text>
+        )}
+      </Box>
+      {connected && link ? (
+        <Composer peerId={peerId} name={name} link={link} />
+      ) : (
+        <Text muted size="sm">
+          Not connected. Go back and press Knock to talk again.
+        </Text>
+      )}
+      {connected ? (
+        <PeerSettings
+          peerId={peerId}
+          name={name}
+          onDisconnect={() =>
+            run('drop', async () => {
+              set(lan, await plugin.request('link.disconnect', { peerId }))
+              await closeChat()
+            })
+          }
+        />
+      ) : link ? (
+        <Button size="xs" variant="ghost" tone="danger" onPress={() => run('drop', async () => { await dropLink(peerId); await closeChat() })}>
+          Remove {name}
+        </Button>
+      ) : null}
     </Stack>
   )
 }
@@ -469,26 +534,24 @@ export default function Panel() {
   const threadId = read(openThread)
   if (threadId) return <ThreadView threadId={threadId} />
   const peerId = read(openChat)
-  if (peerId) return <Chat s={s} peerId={peerId} />
+  if (peerId) return <Conversation s={s} peerId={peerId} />
   const waiting = pendingCount(read(handoffs))
+  const unread = s.links.reduce((n, l) => n + l.unread, 0)
+  const attention = waiting + unread + s.links.filter((l) => l.state === 'incoming').length
   const colleagues: Colleague[] = s.links
     .filter((l) => l.state === 'connected')
     .map((l) => ({ peerId: l.peerId, name: l.name, online: l.online, encrypted: l.encrypted }))
   return (
     <Tabs
       label="Knock Knock"
-      value={read(tab)}
+      value={read(tab) === 'history' ? 'history' : 'chats'}
       onChange={(v) => {
         set(tab, v)
-        if (v === 'handoffs') void loadAgents()
         if (v === 'history') void loadHistory().catch(() => {})
       }}
     >
-      <Tab value="people" label="People" icon="link">
-        <Home s={s} />
-      </Tab>
-      <Tab value="handoffs" label={waiting ? `Handoffs (${waiting})` : 'Handoffs'} icon="agent">
-        <HandoffsTab colleagues={colleagues} />
+      <Tab value="chats" label={attention ? `Chats (${attention})` : 'Chats'} icon="link">
+        <Home s={s} colleagues={colleagues} />
       </Tab>
       <Tab value="history" label="History" icon="calendar">
         <HistoryTab colleagues={colleagues} />

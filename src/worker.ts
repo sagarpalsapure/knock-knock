@@ -70,6 +70,13 @@ export default function activate(orca: OrcaWorkerApi): void {
   const nonces = new NonceCache()
   const lastVerify = new Map<string, number>()
   const lastWarning = new Map<string, number>()
+  /** Latest chat line per colleague, for the chat list. */
+  const lastLine = new Map<string, { text: string; at: number; from: 'me' | 'them' }>()
+  const preview = (m: ChatMessage) => ({
+    text: m.file ? `📎 ${m.file.name}` : m.code ? `‹code› ${m.text.split('\n')[0].slice(0, 60)}` : m.text.slice(0, 120),
+    at: m.at,
+    from: m.from
+  })
   const host = hostname().replace(/\.local$/, '')
 
   const defaultName = () => {
@@ -101,6 +108,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     list.push(message)
     const trimmed = list.slice(-MAX_MESSAGES)
     await orca.storage.set(chatKey(peerId), trimmed as unknown as never)
+    lastLine.set(peerId, preview(message))
     orca.panels.post('chat.message', { peerId, message })
     return trimmed
   }
@@ -129,7 +137,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         unread: l.unread,
         online: isOnline(peers.get(l.peerId)),
         code: l.key ? pairingCode(l.key) : null,
-        encrypted: (l.pv ?? 0) >= SEAL_PROTOCOL
+        encrypted: (l.pv ?? 0) >= SEAL_PROTOCOL,
+        last: lastLine.get(l.peerId) ?? null
       }))
       .sort((a, b) => b.since - a.since)
     return {
@@ -667,6 +676,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     // Connections from before 0.3 used a shared token sent in every request: drop them.
     const old = Object.values(loaded).filter((l) => l.v !== 2)
     links = Object.fromEntries(Object.entries(loaded).filter(([, l]) => l.v === 2))
+    for (const id of Object.keys(links)) {
+      const list = await readChat(id)
+      if (list.length) lastLine.set(id, preview(list[list.length - 1]))
+    }
     const storedNotice = await orca.storage.get('notice')
     notice = typeof storedNotice === 'string' ? storedNotice : null
     if (old.length) {

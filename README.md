@@ -3,10 +3,14 @@
 **Knock on a nearby laptop and start chatting.** See the other Orca laptops on your Wi-Fi, press **Knock**, and chat once they let you in.
 It adds a right-sidebar panel and a status bar item (`Knock · 2 nearby`, or `Knock · 1 new` when a request or message is waiting).
 
+## One conversation per colleague
+
+The **Chats** tab lists the colleagues you're connected to (latest message, unread count, and a badge when a handoff is waiting), with people nearby to knock on below. Open a colleague to see everything with them in one timeline: messages, code, files, and every handoff as a card you can deliver, reply to or close right there. The composer switches between **Message**, **Code** and **Handoff to their agent**, and the upload button sends a file.
+
 ## Chat, code and files
 
-- **Messages and code snippets:** pick *Code snippet · typescript* (or another language) in the chat box to send code with highlighting and its indentation intact.
-- **Files:** open a colleague's chat → **Send a file**, and enter a path (in Finder, select the file and press ⌥⌘C to copy its path). Up to 8 MB per send. Received files land in `~/Downloads/Knock Knock/<colleague>/`; **Show in Finder** opens the folder. Nothing is ever opened or run automatically.
+- **Code:** press **Code** in the composer and pick a language; it shows highlighted with its indentation intact.
+- **Files:** press the upload button in the composer and enter a path (in Finder, select the file and press ⌥⌘C to copy its path). Up to 8 MB per send. Received files land in `~/Downloads/Knock Knock/<colleague>/`; **Show in Finder** opens the folder. Nothing is ever opened or run automatically.
 - **Encrypted:** when both laptops run 0.4 or later, every message, handoff, note and file is encrypted (AES-256-GCM) as well as signed. The chat shows **🔒 Encrypted**. With a colleague still on 0.3 it falls back to signed-only and says so, and files are refused until they update.
 
 ## Agent handoffs
@@ -24,11 +28,11 @@ Colleagues' Claude sessions can pass tasks, context and files to each other, so 
    | `knock_notes`, `knock_add_note` | Shared notes both sides keep: decisions, contracts, who does what |
    | `knock_history` | Who handed off what, and what happened to it |
 
-2. **Your colleague approves:** the handoff waits in their **Handoffs** tab. They pick which of *their* sessions gets it (or start a new Claude session in one of their workspaces) and press **Deliver**, or Decline.
+2. **Your colleague approves:** the handoff shows up as a card in their chat with you. They pick which of *their* sessions gets it (or start a new Claude session in one of their workspaces) and press **Deliver to my agent**, or Decline.
 3. **No impersonation:** the delivered text, including replies, always says it comes from *your colleague's agent*, not from their user, and tells that agent to check with its own person before anything risky.
-4. **Group handoffs:** one send can go to several colleagues. Each gets their own thread and approves on their own; their agent is told who else got it so they can coordinate. In the panel: **Handoffs → New handoff**, tick the colleagues (or **Everyone**).
+4. **Group handoffs:** one send can go to several colleagues. Each gets their own thread and approves on their own; their agent is told who else got it so they can coordinate. In the panel: **Chats → Handoff to several colleagues**, tick the colleagues (or **Everyone**). Each card then appears in that colleague's own chat.
 5. **History:** the **History** tab lists every handoff sent and received, deliveries, declines, replies and files, filterable by colleague. Double-click a row to open its thread.
-6. **Staying in sync:** replies to your handoff go straight back to the session that sent it. Follow-ups in a thread your colleague already approved go to the same session. Both can be switched off under Settings → Plugins → Knock Knock, and each person can stop handoffs from a colleague with the switch in that colleague's chat.
+6. **Staying in sync:** replies to your handoff go straight back to the session that sent it. Follow-ups in a thread your colleague already approved go to the same session. Both can be switched off under Settings → Plugins → Knock Knock, and each person can stop handoffs from a colleague under **Settings** at the bottom of that colleague's chat.
 
 To put a message in front of one of *your own* sessions after you press Deliver, the plugin runs Orca's own CLI (`orca agent send`, `orca agent launch`, `orca orchestration send`). It never does this for anyone else's request without that press, apart from the reply and follow-up settings above. The agent tools listen on `127.0.0.1:47822` only and refuse requests that come from web pages.
 
