@@ -4,6 +4,7 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import { hostname, userInfo } from 'node:os'
 import type { OrcaWorkerApi } from 'orca/worker'
+import { setupHandoffs } from './handoffs'
 import { isLocalNetwork, lanAddresses, LanNode, PEER_TTL_MS, PREFERRED_HTTP_PORT, postJson, type PeerSeen } from './lan'
 
 type StoredLink = {
@@ -99,7 +100,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     const nearby = s.peers.filter((p) => p.online).length
     const unread = s.links.reduce((n, l) => n + l.unread, 0)
     const incoming = s.links.filter((l) => l.state === 'incoming').length
-    const attention = unread + incoming
+    const handoffsPending = handoffs?.pendingCount() ?? 0
+    const attention = unread + incoming + handoffsPending
     const text = attention ? `Knock · ${attention} new` : `Knock · ${nearby} nearby`
     const key = `${text}|${attention > 0}`
     if (key !== lastStatus) {
@@ -111,7 +113,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           tone: attention ? 'accent' : nearby ? 'success' : 'neutral',
           tooltip: node.error
             ? node.error
-            : `${nearby} Orca nearby · ${incoming} request(s) · ${unread} unread. Open the Knock Knock panel.`
+            : `${nearby} Orca nearby · ${incoming} knock(s) · ${unread} unread · ${handoffsPending} handoff(s) waiting. Open the Knock Knock panel.`
         })
         .catch(() => {})
     }
@@ -168,6 +170,28 @@ export default function activate(orca: OrcaWorkerApi): void {
   // ---- network --------------------------------------------------------------------------
   const node = new LanNode(me, sawPeer, log)
   cleanups.add(() => node.stop())
+
+  const envMcp = process.env.KNOCK_MCP_PORT
+  const handoffs = setupHandoffs({
+    orca,
+    node,
+    connected: () =>
+      Object.values(links)
+        .filter((l) => l.state === 'connected')
+        .map((l) => ({ peerId: l.peerId, name: peers.get(l.peerId)?.name ?? l.name, online: isOnline(peers.get(l.peerId)) })),
+    address,
+    token: (peerId) => (links[peerId]?.state === 'connected' ? links[peerId].token : null),
+    from,
+    fromBody,
+    tokenOk: (peerId, body) => tokenOk(peerId, body, ['connected']),
+    peerName: (peerId) => peers.get(peerId)?.name ?? links[peerId]?.name ?? '',
+    me,
+    notify,
+    log,
+    changed: () => void changed(),
+    mcpPort: envMcp !== undefined && envMcp !== '' ? Number(envMcp) : undefined
+  })
+  cleanups.add(() => handoffs.stop())
 
   node.handle('/hello', async (body, { ip }) => {
     if (body.from) sawPeer(fromBody(body, ip))
@@ -238,6 +262,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!tokenOk(p.id, body, ['outgoing', 'incoming', 'connected'])) throw new Error('not_linked')
     delete links[p.id]
     await saveLinks()
+    await handoffs.peerRemoved(p.id)
     changed()
     return { ok: true }
   })
@@ -316,6 +341,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!l) return state()
     delete links[peerId]
     await saveLinks()
+    await handoffs.peerRemoved(peerId)
     // Tell the other side, but don't fail if it is offline.
     await postJson(l.ip, l.port, path, { from: from(), token: l.token }, 2500).catch(() => {})
     return changed()
@@ -412,6 +438,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     } catch (e) {
       log(`start failed: ${(e as Error).message}`)
     }
+    await handoffs.start().catch((e) => log(`handoffs failed: ${(e as Error).message}`))
     changed()
     // Mark peers offline when their beacons stop.
     const sweep = setInterval(() => {

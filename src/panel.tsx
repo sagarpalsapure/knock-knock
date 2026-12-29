@@ -1,4 +1,4 @@
-// Knock Knock panel: who is nearby, connection requests, and a chat per connected Orca.
+// Knock Knock panel: who is nearby, knocks, a chat per colleague, and agent handoffs.
 // All networking happens in src/worker.ts; this file only renders and calls it.
 import {
   atom,
@@ -18,12 +18,16 @@ import {
   Separator,
   set,
   Spinner,
+  Tab,
+  Tabs,
   Stack,
   Text,
   Textarea,
   update,
   type PanelContext
 } from 'orca'
+import { busy, error, ErrorLine, message, run } from './shared'
+import { ColleagueTools, handoffs, HandoffsTab, loadAgents, loadNotes, openThread, pendingCount, ThreadView } from './handoffs-panel'
 
 const lan = atom<LanState | null>(null)
 /** Open chat's peer id, or null for the home list. Keyed so a hot reload keeps it. */
@@ -31,31 +35,14 @@ const openChat = atom<string | null>('openChat', null)
 const messages = atom<ChatMessage[]>([])
 const draft = atom('draft', '')
 const address = atom('address', '')
-const error = atom<string | null>(null)
-const busy = atom<string | null>(null)
-
-function message(e: unknown): string {
-  return e instanceof Error ? e.message : String(e)
-}
-
-async function run(key: string, fn: () => Promise<unknown>): Promise<void> {
-  set(busy, key)
-  set(error, null)
-  try {
-    await fn()
-  } catch (e) {
-    set(error, message(e))
-  } finally {
-    set(busy, null)
-  }
-}
-
+const tab = atom('tab', 'people', { persist: 'plugin' })
 async function openChatWith(peerId: string): Promise<void> {
   set(openChat, peerId)
   set(messages, [])
   await plugin.request('chat.view', { peerId })
   set(messages, await plugin.request('chat.get', { peerId }))
   set(lan, await plugin.request('chat.read', { peerId }))
+  void loadNotes(peerId).catch(() => {})
 }
 
 async function closeChat(): Promise<void> {
@@ -77,12 +64,27 @@ async function send(): Promise<void> {
 export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(
     plugin.on('state.changed', (s) => set(lan, s)),
+    plugin.on('handoffs.changed', (h) => {
+      const before = pendingCount(read(handoffs))
+      set(handoffs, h)
+      if (pendingCount(h) > before) void loadAgents()
+    }),
+    plugin.on('notes.changed', ({ peerId }) => {
+      if (read(openChat) === peerId) void loadNotes(peerId).catch(() => {})
+    }),
     plugin.on('chat.message', ({ peerId, message: m }) => {
       if (read(openChat) !== peerId) return
       update(messages, (list) => (list.some((x) => x.id === m.id) ? list : [...list, m]))
       if (m.from === 'them') void plugin.request('chat.read', { peerId })
     })
   )
+  void plugin
+    .request('handoffs.get')
+    .then((h) => {
+      set(handoffs, h)
+      if (pendingCount(h) || read(tab) === 'handoffs') void loadAgents()
+    })
+    .catch(() => {})
   void plugin
     .request('state.get')
     .then((s) => set(lan, s))
@@ -92,19 +94,6 @@ export function setup(ctx: PanelContext): void {
   ctx.signal.addEventListener('abort', () => {
     void plugin.request('chat.view', { peerId: null }).catch(() => {})
   })
-}
-
-function ErrorLine() {
-  const e = read(error)
-  if (!e) return null
-  return (
-    <Callout tone="danger" icon="error">
-      <Row justify="between" align="center">
-        <Text size="sm">{e}</Text>
-        <IconButton icon="close" label="Dismiss" size="xs" variant="ghost" onPress={() => set(error, null)} />
-      </Row>
-    </Callout>
-  )
 }
 
 function stateBadge(link: LanLink | undefined, online: boolean) {
@@ -348,6 +337,7 @@ function Chat({ s, peerId }: { s: LanState; peerId: string }) {
           Not connected. Go back and press Knock to talk again.
         </Text>
       )}
+      {connected ? <ColleagueTools peerId={peerId} name={name} /> : null}
     </Stack>
   )
 }
@@ -355,6 +345,26 @@ function Chat({ s, peerId }: { s: LanState; peerId: string }) {
 export default function Panel() {
   const s = read(lan)
   if (!s) return <Spinner label="Starting Knock Knock" />
+  const threadId = read(openThread)
+  if (threadId) return <ThreadView threadId={threadId} />
   const peerId = read(openChat)
-  return peerId ? <Chat s={s} peerId={peerId} /> : <Home s={s} />
+  if (peerId) return <Chat s={s} peerId={peerId} />
+  const waiting = pendingCount(read(handoffs))
+  return (
+    <Tabs
+      label="Knock Knock"
+      value={read(tab)}
+      onChange={(v) => {
+        set(tab, v)
+        if (v === 'handoffs') void loadAgents()
+      }}
+    >
+      <Tab value="people" label="People" icon="link">
+        <Home s={s} />
+      </Tab>
+      <Tab value="handoffs" label={waiting ? `Handoffs (${waiting})` : 'Handoffs'} icon="agent">
+        <HandoffsTab />
+      </Tab>
+    </Tabs>
+  )
 }

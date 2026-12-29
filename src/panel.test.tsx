@@ -76,3 +76,44 @@ test('empty network shows the searching state', async () => {
   assert.ok(view.summary().some((line) => line.includes('Looking for other Orca')), view.summary().join('\n'))
   await view.unmount()
 })
+
+test('handoffs tab: a pending handoff is delivered to the chosen session', async () => {
+  const thread: HandoffThread = {
+    id: 'kk-0000aaaa',
+    peerId: 'f1',
+    peerName: 'Asha (air)',
+    direction: 'in',
+    kind: 'task',
+    title: 'Add refund endpoint',
+    createdAt: 1,
+    updatedAt: 1,
+    status: 'pending',
+    origin: null,
+    messages: [{ id: 'm1', from: 'them', body: 'Please add **POST /refunds**', at: 1 }]
+  }
+  let hs: HandoffState = { threads: [thread], prefs: {}, settings: { autoReplies: true, autoFollowups: true }, agentTools: { port: 47822, error: null } }
+  const delivered: unknown[] = []
+  const host = mockHost({
+    requests: {
+      'state.get': () => ({ me, peers: [friend], links: [{ peerId: 'f1', name: friend.name, state: 'connected', since: 1, unread: 0, online: true }] }),
+      'handoffs.get': () => hs,
+      'handoffs.agents': () => ({
+        agents: [{ sessionId: 's1', kind: 'chat', agent: 'claude', state: 'done', title: 'Payments API', workspace: 'api · main' }],
+        workspaces: [{ worktreeId: 'wt1', name: 'api · main' }]
+      }),
+      'handoff.deliver': (input: unknown) => {
+        delivered.push(input)
+        hs = { ...hs, threads: [{ ...thread, status: 'delivered', wasDelivered: true, messages: [{ ...thread.messages[0], delivered: true }] }] }
+        return hs
+      }
+    }
+  })
+  const view = await mount(panel, { host, persisted: { plugin: { tab: 'handoffs' } } })
+  assert.ok(view.find({ text: 'Handoffs (1)' }) || view.summary().some((l) => l.includes('Handoffs (1)')), view.summary().join('\n'))
+  assert.ok(view.find({ text: 'Add refund endpoint' }))
+  assert.ok(view.find({ text: "From Asha (air)'s agent" }) || view.findAll({ text: /From Asha/ }).length > 0)
+  await view.press({ text: 'Deliver' })
+  assert.deepEqual(delivered, [{ threadId: 'kk-0000aaaa', target: { type: 'session', sessionId: 's1' } }])
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})
