@@ -20,6 +20,8 @@ const { deriveLinkKey, isPublicKey, newKeyPair, NonceCache, pairingCode, verifyR
 const name = process.argv[2] ?? 'Test Friend'
 const ask = process.argv.includes('--ask')
 const sendHandoff = process.argv.includes('--handoff')
+const demoAt = process.argv.findIndex((a) => a.startsWith('--demo'))
+const demo = demoAt > 0 ? (process.argv[demoAt].split('=')[1] ?? 'full') : null
 const onlyAt = process.argv.indexOf('--only')
 const only = onlyAt > 0 ? process.argv[onlyAt + 1] : null
 const id = randomUUID()
@@ -37,6 +39,7 @@ function connected(l: Link, peerId: string) {
   delete l.myPriv
   console.log(`connected to ${l.name} · code ${pairingCode(l.key!)}`)
   if (sendHandoff) setTimeout(() => void handoffTo(peerId, l), 1000)
+  if (demo) setTimeout(() => void runDemo(peerId, l), 1500)
 }
 
 async function knock(p: PeerSeen) {
@@ -198,6 +201,57 @@ node.handleSigned('/message', async (b, f) => {
   }, 800)
   return { ok: true }
 })
+
+/** `--demo` (or `--demo=short`): a believable conversation for looking at the UI. */
+async function runDemo(peerId: string, l: Link) {
+  const { writeFileSync, mkdirSync, readFileSync } = await import('node:fs')
+  const { createHash } = await import('node:crypto')
+  const { tmpdir } = await import('node:os')
+  const pause = (ms: number) => new Promise((r) => setTimeout(r, ms))
+  const say = async (text: string, code?: string) => {
+    await signedPost(l.ip, l.port, '/message', { message: { id: randomUUID(), text, ...(code ? { code: { language: code } } : {}) } }, signer(peerId, l)).catch((e) =>
+      console.log('demo message failed', e.message)
+    )
+    await pause(700)
+  }
+  const wireFile = (name: string, content: string) => {
+    const dir = `${tmpdir()}/knock-demo`
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(`${dir}/${name}`, content)
+    const buf = readFileSync(`${dir}/${name}`)
+    return { name, size: buf.length, sha256: createHash('sha256').update(buf).digest('hex'), data: buf.toString('base64') }
+  }
+  if (demo === 'short') {
+    await say('thanks for reviewing the checkout PR yesterday 🙏')
+    await say('merged it this morning, prod looks fine')
+    return
+  }
+  await say('hey! morning 👋')
+  await say("I'm picking up the refunds work today. Spec is almost final")
+  await say('this is the idempotency check we agreed on:')
+  await say('const key = req.header("Idempotency-Key")\nif (!key) throw new BadRequest("Idempotency-Key is required")\n\nconst seen = await cache.get(`refund:${key}`)\nif (seen) return res.json(seen)', 'typescript')
+  const spec = wireFile(
+    'refund-api-v2.md',
+    '# Refund API v2\n\nPOST /refunds\n\n- amount (paise), order_id, reason\n- Idempotency-Key header required\n- 202 Accepted, webhook refund.completed\n'
+  )
+  await signedPost(l.ip, l.port, '/file', { message: { id: randomUUID(), file: spec } }, signer(peerId, l), 30000).catch((e) => console.log('demo file failed', e.message))
+  await pause(700)
+  await say('handing the endpoint to your Claude, details in the card 👇')
+  await signedPost(l.ip, l.port, '/handoff', {
+    thread: { id: `kk-${randomBytes(4).toString('hex')}`, kind: 'task', title: 'Add POST /refunds (v2 contract)' },
+    message: {
+      id: randomUUID(),
+      body: '## Goal\nAdd `POST /refunds` in the payments service, following the v2 contract (attached).\n\n## Decided so far\n- Reuse `PaymentService.reverse()`; no new gateway calls\n- Idempotency key is **required** (see the snippet in chat)\n- Branch: `feat/refunds-v2`\n\n## Not yet decided\n- Partial refunds: do them now or later?\n\nPlease reply in this thread with the PR link.',
+      files: [spec]
+    }
+  }, signer(peerId, l), 30000).catch((e) => console.log('demo handoff failed', e.message))
+  await pause(900)
+  await signedPost(l.ip, l.port, '/handoff', {
+    thread: { id: `kk-${randomBytes(4).toString('hex')}`, kind: 'question', title: 'Which Postgres version is staging on?' },
+    message: { id: randomUUID(), body: 'Quick one: which Postgres version runs on staging? I need it for the refunds migration.' }
+  }, signer(peerId, l)).catch((e) => console.log('demo question failed', e.message))
+  console.log('demo sent')
+}
 
 await node.start()
 console.log(`${name} is on the network (port ${node.port}). Ctrl-C to stop.`)
