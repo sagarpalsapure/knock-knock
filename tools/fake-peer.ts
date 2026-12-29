@@ -217,7 +217,7 @@ node.handleSigned('/message', async (b, f) => {
     if (/thanks|great|done|merged|shipped/i.test(text)) void signedPost(l.ip, l.port, '/react', { id: mid, emoji: '🎉', on: true }, signer(f.peerId, l)).catch(() => {})
   }, 500)
   setTimeout(() => {
-    void signedPost(l.ip, l.port, '/message', { message: { id: randomUUID(), text: `👋 ${name} got: "${text}"` } }, signer(f.peerId, l))
+    void signedPost(l.ip, l.port, '/message', { message: { id: randomUUID(), text: `${name} got: "${text}"` } }, signer(f.peerId, l))
       .catch((e) => console.log('reply failed', e.message))
   }, 800)
   return { ok: true }
@@ -246,13 +246,13 @@ async function runDemo(peerId: string, l: Link) {
     signedPost(l.ip, l.port, '/presence', { presence: { text, focus, until: focus ? Date.now() + 45 * 60000 : null, agents: [{ title: 'Refund endpoint', state: 'working', repo: 'shop' }, { title: 'Checkout flaky test', state: 'done', repo: 'shop' }] } }, signer(peerId, l)).catch(() => {})
   if (demo === 'short') {
     await status('Design review', true)
-    await say('thanks for reviewing the checkout PR yesterday 🙏')
+    await say('thanks for reviewing the checkout PR yesterday')
     await say('merged it this morning, prod looks fine')
     return
   }
   await status('On the refunds release')
   setInterval(() => void status('On the refunds release'), 50000)
-  await say('hey! morning 👋')
+  await say('hey! morning')
   await say("I'm picking up the refunds work today. Spec is almost final")
   await say('this is the idempotency check we agreed on:')
   await say('const key = req.header("Idempotency-Key")\nif (!key) throw new BadRequest("Idempotency-Key is required")\n\nconst seen = await cache.get(`refund:${key}`)\nif (seen) return res.json(seen)', 'typescript')
@@ -262,7 +262,7 @@ async function runDemo(peerId: string, l: Link) {
   )
   await signedPost(l.ip, l.port, '/file', { message: { id: randomUUID(), file: spec } }, signer(peerId, l), 30000).catch((e) => console.log('demo file failed', e.message))
   await pause(700)
-  await say('handing the endpoint to your Claude, details in the card 👇')
+  await say('handing the endpoint to your Claude, details in the card')
   await signedPost(l.ip, l.port, '/handoff', {
     thread: { id: `kk-${randomBytes(4).toString('hex')}`, kind: 'task', title: 'Add POST /refunds (v2 contract)' },
     message: {

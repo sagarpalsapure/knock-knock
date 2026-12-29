@@ -92,10 +92,7 @@ export function setupPresence(ctx: PeerCtx) {
       const key = `${c.peerId}|${c.repo}|${c.files.join(',')}`
       if (warned.has(key)) continue
       warned.add(key)
-      ctx.notify(
-        `⚠️ You and ${c.name} are both editing ${c.files.length === 1 ? c.files[0] : `${c.files.length} files`}`,
-        `${c.repo}: talk before you both commit. Open Knock Knock to see the files.`
-      )
+      ctx.notify(c.name, `Also editing ${c.files.length === 1 ? c.files[0] : `${c.files.length} of your files`} in ${c.repo}`)
     }
     const changed = JSON.stringify(next) !== JSON.stringify(collisions)
     collisions = next

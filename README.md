@@ -3,21 +3,26 @@
 **Knock on a nearby laptop and start chatting.** See the other Orca laptops on your Wi-Fi, press **Knock**, and chat once they let you in.
 It adds a right-sidebar panel and a status bar item (`Knock · 2 nearby`, or `Knock · 1 new` when a request or message is waiting).
 
-## One conversation per colleague
+## One inbox, one conversation per colleague
 
-The **Chats** tab lists the colleagues you're connected to (latest message, their status, unread count, and a badge when a handoff is waiting), then your team rooms, then people nearby to knock on. Pin a colleague (★) to keep them at the top. Open a colleague to see everything with them in one timeline: messages, code, files, and every handoff as a card you can deliver, reply to or close right there. A **New** divider marks where you left off; **Show earlier** loads older items. The composer switches between **Message**, **Code**, **❓ Ask their agent** and **Handoff to their agent**, and the upload button sends a file.
+![Home](assets/screenshot-home.png)
 
-Three tabs: **💬 Chats**, **📋 Board** (every task handoff, both ways, in To do / In progress / Done) and **🕘 History**. The search box at the top looks through chats, handoffs, notes and rooms.
+Three tabs: **Home**, **Tasks** and **Activity**.
+
+- **Home** is one inbox for the people you're connected to and your channels, newest first, with the last line, the time and an unread count on each row. Filter by **All**, **Unread**, **DMs** or **Channels**, or **Mark all read**. Knock requests sit at the top with **Accept** and **Decline**; people nearby to knock on are at the bottom. Pin a colleague (star) to keep them at the top. The search box looks through chats, handoffs, notes and channels.
+- **A conversation** shows everything with that colleague in one timeline: messages, code, files, and every handoff as a message from their agent that you can deliver, reply to or close right there. A **New** line marks where you left off. The message box stays at the bottom: **+** attaches a file, **< >** sends code, the robot asks their agent a question and the rocket hands their agent a task. Cmd+Enter sends. The gear shows the details: encryption, the check code, their agents, shared notes, sharing a session and permissions.
+- **Tasks** shows every task handoff, both ways, in To do / In progress / Done. **Group handoff** sends one handoff to several colleagues.
+- **Activity** has the daily catch-up and the history of who handed off what.
 
 ## Chat, code and files
 
-- **Ticks:** ⏳ queued, ✓ delivered (their laptop has it), ✓✓ read (they opened the chat).
-- **Reply, react, edit, delete:** the ⋯ button on a message replies with a quote, adds a reaction (👍 ✅ 👀 ❤️ 😂 🎉 🙏, also on handoff cards), or edits or deletes your own message on both sides.
+- **Ticks:** queued, sent (their laptop has it), seen (they opened the chat).
+- **Reply, react, edit, delete:** the ... button on a message replies with a quote, adds an emoji reaction, or edits or deletes your own message on both sides.
 - **Offline colleagues:** messages, handoffs and replies to someone who is offline wait in an outbox (kept across restarts, up to 7 days) and go out in order the moment their laptop proves it's back. Files aren't queued.
-- **Export:** the ⬇ button in a chat, thread or room writes it to Markdown in `~/Downloads/Knock Knock/exports/` and shows it in Finder.
-- **Code:** press **Code** in the composer and pick a language; it shows highlighted with its indentation intact.
-- **Files:** press the upload button in the composer and enter a path (in Finder, select the file and press ⌥⌘C to copy its path). Up to 8 MB per send. Received files land in `~/Downloads/Knock Knock/<colleague>/`; **Show in Finder** opens the folder. Nothing is ever opened or run automatically.
-- **Encrypted:** when both laptops run 0.4 or later, every message, handoff, note and file is encrypted (AES-256-GCM) as well as signed. The chat shows **🔒 Encrypted**. With a colleague still on 0.3 it falls back to signed-only and says so, and files are refused until they update.
+- **Export:** the download button in a chat, thread or channel writes it to Markdown in `~/Downloads/Knock Knock/exports/` and shows it in Finder.
+- **Code:** press **< >** in the message box and pick a language; it shows highlighted with its indentation intact.
+- **Files:** press **+** in the message box and enter a path (in Finder, select the file and press ⌥⌘C to copy its path). Up to 8 MB per send. Received files land in `~/Downloads/Knock Knock/<colleague>/`; **Show in Finder** opens the folder. Nothing is ever opened or run automatically.
+- **Encrypted:** when both laptops run 0.4 or later, every message, handoff, note and file is encrypted (AES-256-GCM) as well as signed. The conversation details say **End-to-end encrypted**. With a colleague still on 0.3 it falls back to signed-only and says so, and files are refused until they update.
 
 ## Agent handoffs
 
@@ -53,14 +58,15 @@ To put a message in front of one of *your own* sessions after you press Deliver,
 
 Sessions started before you installed the plugin don't have the tools. Start a new session, or turn on **knock-knock** for that workspace under Settings → MCP servers.
 
-## Status, focus, rooms and the daily digest
+## Status, pausing, channels and the daily digest
 
-- **Status and focus:** set a short status ("On the refunds release") that colleagues see next to your name. **Focus** (30 min, 1 or 2 hours, or until you stop) holds your notifications back and shows 🎯 to colleagues and their agents; everything still collects in the panel.
+- **Status and pausing:** set a short status ("On the refunds release") that colleagues see next to your name. **Pause notifications** (for an hour, or until you resume) holds your notifications back and tells colleagues and their agents; everything still collects in the panel.
 - **Live agent status (opt-in):** share which of your agents are working (session titles only). Colleagues see it in your chat; their agents see it in `knock_colleagues`.
 - **Collision warnings (opt-in):** share which files you have uncommitted changes in. When you and a colleague both change the same file in the same repo, you both get a heads-up. Repos are matched by a hash of the remote URL; the URL isn't sent.
-- **Team rooms:** a group chat with colleagues you're connected to. Your laptop is the hub: members send to you and you pass messages on, so members only need a connection with you. Every hop is a signed, encrypted call between two connected laptops; the room says who the hub is.
+- **Channels:** press **New channel** for a group chat with colleagues you're connected to. Your laptop is the hub: members send to you and you pass messages on, so members only need a connection with you. Every hop is a signed, encrypted call between two connected laptops; the channel says who the hub is.
+- **Notifications:** the title says who it's from and the body is one short line. A burst from the same person becomes one notification.
 - **Daily digest:** once a day after 9:00, a summary of what's waiting, what got done for you and the last 24 hours (Settings → Plugins → Knock Knock to turn it off).
-- **Auto-clean:** set **retention days** in the plugin settings to delete chat messages, closed handoffs, history and room messages older than that. 0 (the default) keeps everything. Received files are never deleted.
+- **Auto-clean:** set **retention days** in the plugin settings to delete chat messages, closed handoffs, history and channel messages older than that. 0 (the default) keeps everything. Received files are never deleted.
 
 All of these need Knock Knock 0.5 on both sides; with someone on 0.4 the chat says which features need an update.
 
@@ -98,7 +104,7 @@ Needs Orca 1.4.276 or newer.
 5. Check that the six-digit code on your screen matches the one on theirs.
 6. To let your Claude sessions pass tasks to each other, start a new Claude session in Orca. It gets the `knock_*` tools.
 
-Everyone who wants to connect needs Knock Knock 0.3 or later; encryption and files need 0.4 on both sides, and the 0.5 features (ticks, reactions, rooms, board sync, diffs, status) need 0.5 on both sides.
+Everyone who wants to connect needs Knock Knock 0.3 or later; encryption and files need 0.4 on both sides, and the 0.5 features (ticks, reactions, channels, board sync, diffs, status) need 0.5 on both sides.
 
 ## When peers don't show up
 
@@ -131,7 +137,7 @@ Files:
 - `src/outbox.ts`: the offline queue
 - `src/presence.ts`: status, focus, shared agents and collision warnings
 - `src/gitops.ts`: diffs, `git apply`, uncommitted files per repo
-- `src/rooms.ts`, `src/rooms-panel.tsx`: team rooms
+- `src/rooms.ts`, `src/rooms-panel.tsx`: channels
 - `src/archive.ts`: search, Markdown export, the daily digest, auto-clean
 - `src/panel.tsx`, `src/handoffs-panel.tsx`, `src/shared.tsx`: the UI
 - `src/protocol.ts`: the panel ↔ worker contract

@@ -3,6 +3,9 @@
 // and every hop is still a signed (and on 0.4+ encrypted) call between two connected laptops.
 // The hub vouches for who wrote what; the room says which colleague is the hub.
 import { randomBytes, randomUUID } from 'node:crypto'
+
+/** Slack-style channel name for notifications: "Payments squad" → payments-squad. */
+const channel = (name: string) => name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'room'
 import { plain, V5, type PeerCtx } from './ctx'
 
 const MAX_ROOMS = 30
@@ -35,7 +38,7 @@ export function setupRooms(ctx: PeerCtx) {
     r.messages = [...r.messages, m].slice(-MAX_ROOM_MESSAGES)
     if (!m.mine && viewing !== r.id) {
       r.unread += 1
-      ctx.notify(`${r.name} · ${fromName ?? m.author}`, m.text.length > 140 ? `${m.text.slice(0, 140)}…` : m.text)
+      ctx.notify(`#${channel(r.name)}`, `${fromName ?? m.author}: ${m.text}`)
     }
     await save()
     post(r.id)
@@ -110,7 +113,7 @@ export function setupRooms(ctx: PeerCtx) {
       ? { ...existing, name: clean(w?.name, 60) || existing.name, members }
       : { id, name: clean(w?.name, 60) || 'Room', hub: peerId, hubName, members, messages: [], unread: 0, createdAt: Date.now() }
     await save()
-    if (!existing) ctx.notify(`${hubName} added you to "${rooms[id].name}"`, 'A team room in Knock Knock. Leave it any time.')
+    if (!existing) ctx.notify(`#${channel(rooms[id].name)}`, `${hubName} added you`)
     post(id)
     return { ok: true }
   })
@@ -163,7 +166,7 @@ export function setupRooms(ctx: PeerCtx) {
     if (!r || r.hub !== peerId) throw new Error('unknown_room')
     delete rooms[id]
     await save()
-    ctx.notify(`"${r.name}" was closed`, `${r.hubName} closed the room.`)
+    ctx.notify(`#${channel(r.name)}`, `${r.hubName} closed this channel`)
     post(id)
     return { ok: true }
   })

@@ -206,8 +206,8 @@ export function setupHandoffs(ctx: HandoffContext) {
     const who = t.peerName
     const isReply = t.direction === 'out'
     const head = isReply
-      ? `📨 Knock Knock · reply from ${who}'s agent to your handoff "${t.title}" (thread ${t.id})`
-      : `📨 Knock Knock · ${t.kind} from ${who}'s agent · "${t.title}" (thread ${t.id})${
+      ? `Knock Knock · reply from ${who}'s agent to your handoff "${t.title}" (thread ${t.id})`
+      : `Knock Knock · ${t.kind} from ${who}'s agent · "${t.title}" (thread ${t.id})${
           t.group?.others.length ? `\nAlso sent to: ${t.group.others.join(', ')}. Coordinate with them if the work overlaps.` : ''
         }`
     const files = msgs.flatMap((m) => m.files ?? []).filter((f) => f.path)
@@ -528,7 +528,7 @@ export function setupHandoffs(ctx: HandoffContext) {
         }
       }
       post()
-      ctx.notify(`📨 ${p.name}'s agent sent you a ${kind}`, `${t.title}. Open Knock Knock to deliver it to one of your sessions.`)
+      ctx.notify(`${p.name}'s agent`, `Sent you a ${kind}: ${t.title}`)
       return { ok: true, status: 'pending' }
     }
     if (t.peerId !== p.id) throw new Error('bad_thread')
@@ -542,10 +542,7 @@ export function setupHandoffs(ctx: HandoffContext) {
     t.status = 'pending'
     await save()
     post()
-    ctx.notify(
-      t.direction === 'out' ? `📨 ${p.name}'s agent replied` : `📨 More from ${p.name}'s agent`,
-      `${t.title}. Open Knock Knock → Handoffs.`
-    )
+    ctx.notify(`${p.name}'s agent`, `${t.direction === 'out' ? 'Replied' : 'Follow-up'}: ${t.title}`)
     return { ok: true, status: 'pending' }
   })
 
@@ -561,7 +558,7 @@ export function setupHandoffs(ctx: HandoffContext) {
       t.remote = 'declined'
       t.status = 'declined'
       recordThread(t, 'they_declined')
-      ctx.notify(`${p.name} declined your handoff`, t.title)
+      ctx.notify(p.name, `Declined: ${t.title}`)
     } else if (status === 'closed') {
       t.remote = 'closed'
       t.status = 'closed'
@@ -572,7 +569,7 @@ export function setupHandoffs(ctx: HandoffContext) {
       t.progress = pr
       t.progressNote = clean(body.note, 300) || undefined
       recordThread(t, 'they_progress', `${PROGRESS_LABEL[pr]}${t.progressNote ? `: ${t.progressNote}` : ''}`)
-      if (pr === 'done') ctx.notify(`✅ ${p.name} finished "${t.title}"`, t.progressNote ?? 'Marked done on their board.')
+      if (pr === 'done') ctx.notify(`${p.name}'s agent`, `Finished: ${t.title}${t.progressNote ? ` · ${t.progressNote}` : ''}`)
     } else throw new Error('bad_status')
     t.updatedAt = Date.now()
     await save()
@@ -1022,7 +1019,7 @@ export function setupHandoffs(ctx: HandoffContext) {
         for (const t of due) delete t.snoozedUntil
         await save()
         post()
-        for (const t of due.filter((x) => x.status === 'pending')) ctx.notify(`⏰ Back from snooze: ${t.title}`, `From ${t.peerName}. Open Knock Knock to deliver or decline it.`)
+        for (const t of due.filter((x) => x.status === 'pending')) ctx.notify(t.peerName, `Back from snooze: ${t.title}`)
       }, 30000)
       post()
     },

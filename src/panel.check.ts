@@ -4,7 +4,7 @@ import { defineCheck } from 'orca/testing'
 
 const extra = { status: { text: '', focus: false, until: null, shareAgents: false, shareEdits: false }, collisions: [], digest: null, rooms: [] }
 const now = Date.now()
-const me = { id: 'me', name: 'Sagar (MBP)', ips: ['10.0.0.12'], port: 47820, error: null, notice: null }
+const me = { id: 'me', name: 'Sam (MBP)', ips: ['10.0.0.12'], port: 47820, error: null, notice: null }
 const asha: LanLink = {
   peerId: 'asha',
   name: 'Asha (air)',
@@ -48,7 +48,7 @@ const state: LanState = {
   links: [asha, ravi],
   digest: {
     at: now,
-    lines: ['📨 1 handoff waiting for you: "Add the refund endpoint" from Asha (air)', '🔧 In progress for you: "Migrate refunds table" (Ravi (mini))', 'Last 24 hours: 3 handoffs sent, 2 received, 1 file shared']
+    lines: ['1 handoff waiting for you: "Add the refund endpoint" from Asha (air)', 'In progress for you: "Migrate refunds table" (Ravi (mini))', 'Last 24 hours: 3 handoffs sent, 2 received, 1 file shared']
   },
   collisions: [{ peerId: 'asha', name: 'Asha (air)', repo: 'shop', files: ['src/payments/refund.ts'] }],
   rooms: [
@@ -56,7 +56,7 @@ const state: LanState = {
       id: 'r-0000aaaa',
       name: 'Payments squad',
       hub: 'me',
-      hubName: 'Sagar (MBP)',
+      hubName: 'Sam (MBP)',
       members: [
         { peerId: 'asha', name: 'Asha (air)' },
         { peerId: 'ravi', name: 'Ravi (mini)' }
@@ -85,6 +85,12 @@ const threads: HandoffThread[] = [
         from: 'them',
         at: now - 60000,
         body: 'Please add `POST /refunds` on branch `feat/refunds`.\n\n- reuse `PaymentService.reverse()`\n- idempotency key is required',
+        diff: {
+          text: 'diff --git a/src/payments/refund.ts b/src/payments/refund.ts\n--- a/src/payments/refund.ts\n+++ b/src/payments/refund.ts\n@@ -12,6 +12,9 @@ export async function refund(req: Request) {\n   const order = await orders.get(req.body.orderId)\n+  const key = req.header(\'Idempotency-Key\')\n+  if (!key) throw new BadRequest(\'Idempotency-Key is required\')\n+  if (await cache.get(`refund:${key}`)) return cache.get(`refund:${key}`)\n   return PaymentService.reverse(order)\n }\n',
+          repo: 'shop',
+          branch: 'feat/refunds',
+          key: 'k'
+        },
         files: [{ name: 'refund-spec.pdf', size: 184000, path: '/Users/me/Downloads/Knock Knock/Asha (air)/kk-11112222/refund-spec.pdf' }]
       }
     ]
@@ -132,6 +138,26 @@ const chat: ChatMessage[] = [
   { id: 'c3', from: 'them', text: 'const key = req.header("Idempotency-Key")\nif (!key) throw new BadRequest()', at: now - 65000, code: { language: 'typescript' } },
   { id: 'c4', from: 'them', text: 'pushed the migration, can you check?', at: now - 120000 + 100000 }
 ]
+const ev = (i: number, peer: string, event: HistoryEventKind, title: string, detail?: string, kind: HandoffKind = 'task'): HistoryEvent => ({
+  id: `h${i}`,
+  at: now - i * 1400000,
+  peerId: peer === 'Asha (air)' ? 'asha' : 'ravi',
+  peerName: peer,
+  event,
+  title,
+  kind,
+  ...(detail ? { detail } : {})
+})
+const history: HistoryEvent[] = [
+  ev(1, 'Asha (air)', 'received', 'Add the refund endpoint', '1 file'),
+  ev(2, 'Ravi (mini)', 'they_progress', 'Migrate refunds table', 'In progress: backfill running'),
+  ev(3, 'Asha (air)', 'reply_received', 'Which Postgres version on staging?', undefined, 'question'),
+  ev(4, 'Ravi (mini)', 'they_delivered', 'Migrate refunds table'),
+  ev(5, 'Asha (air)', 'diff_applied', 'Fix checkout rounding', 'Applied cleanly in shop (main)'),
+  ev(6, 'Ravi (mini)', 'sent', 'Migrate refunds table'),
+  ev(7, 'Asha (air)', 'file_received', 'refund-spec.pdf', '179.7 KB'),
+  ev(8, 'Asha (air)', 'sent', 'Which Postgres version on staging?', undefined, 'question')
+]
 const requests = {
   'state.get': () => state,
   'handoffs.get': () => handoffState,
@@ -143,9 +169,17 @@ const requests = {
   'chat.get': () => chat,
   'chat.read': () => state,
   'notes.get': () => [{ id: 'n1', author: 'them' as const, authorName: 'Asha (air)', text: 'Refund API contract frozen at v2', at: now - 5000000 }],
-  'history.get': () => [],
+  'history.get': () => history,
   'templates.get': () => [],
-  'room.get': () => state.rooms[0],
+  'room.get': () => ({
+    ...state.rooms[0],
+    messages: [
+      { id: 'r1', author: 'Asha (air)', mine: false, text: 'refund endpoint is up on feat/refunds', at: now - 3000000 },
+      { id: 'r2', author: 'Sam (MBP)', mine: true, text: 'nice, reviewing after lunch', at: now - 2700000 },
+      { id: 'r3', author: 'Ravi (mini)', mine: false, text: 'backfill is at 60%, should finish by 4', at: now - 1500000 },
+      { id: 'rm1', author: 'Ravi (mini)', mine: false, text: 'standup moved to 11', at: now - 900000 }
+    ]
+  }),
   'room.view': () => ({ ok: true as const }),
   'room.read': () => state
 }
@@ -153,5 +187,9 @@ const requests = {
 export default defineCheck({
   fresh: {},
   named: { settings: { displayName: 'Dev (laptop)' } },
-  chats: { requests }
+  chats: { requests, persisted: { plugin: { tab: 'chats', openChat: null, openRoom: null } } },
+  conversation: { requests, persisted: { plugin: { tab: 'chats', openChat: 'asha', openRoom: null } } },
+  board: { requests, persisted: { plugin: { tab: 'board', openChat: null, openRoom: null } } },
+  history: { requests, persisted: { plugin: { tab: 'history', openChat: null, openRoom: null } } },
+  room: { requests, persisted: { plugin: { tab: 'chats', openChat: null, openRoom: 'r-0000aaaa' } } }
 })

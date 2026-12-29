@@ -84,10 +84,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     text: m.deleted
       ? 'Message deleted'
       : m.file
-        ? `📎 ${m.file.name}`
+        ? `File: ${m.file.name}`
         : m.code
           ? `‹code› ${m.text.split('\n')[0].slice(0, 60)}`
-          : `${m.status === 'queued' ? '⏳ ' : ''}${m.text.slice(0, 120)}`,
+          : `${m.status === 'queued' ? '(queued) ' : ''}${m.text.slice(0, 120)}`,
     at: m.at,
     from: m.from
   })
@@ -106,9 +106,34 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   const log = (msg: string) => console.log(`[knock-knock] ${msg}`)
   /** Focus mode holds notifications back; the panel and status bar still count everything. */
+  // Notifications read like Slack's: the title is who, the body one short line. A burst from the
+  // same sender becomes one notification ("3 new · latest line") instead of a stack of them.
+  const pending = new Map<string, { title: string; bodies: string[]; timer: ReturnType<typeof setTimeout> }>()
+  const lastShown = new Map<string, number>()
+  const BURST_MS = 2500
+  const QUIET_MS = 8000
+  const show = (key: string) => {
+    const p = pending.get(key)
+    pending.delete(key)
+    if (!p || presence?.focused()) return
+    lastShown.set(key, Date.now())
+    const last = p.bodies[p.bodies.length - 1] ?? ''
+    const body = p.bodies.length > 1 ? `${p.bodies.length} new · ${last}` : last
+    void orca.host.call('notifications.show', { title: p.title, body: body || undefined }).catch(() => {})
+  }
   const notify = (title: string, body?: string) => {
     if (presence?.focused()) return
-    void orca.host.call('notifications.show', { title, body }).catch(() => {})
+    const key = title
+    const line = (body ?? '').replace(/\s+/g, ' ').trim()
+    const short = line.length > 120 ? `${line.slice(0, 119)}…` : line
+    const p = pending.get(key)
+    if (p) {
+      p.bodies.push(short)
+      return
+    }
+    // Wait a moment to gather a burst; wait longer if this sender just notified.
+    const recent = Date.now() - (lastShown.get(key) ?? 0) < QUIET_MS
+    pending.set(key, { title, bodies: [short], timer: setTimeout(() => show(key), recent ? QUIET_MS : BURST_MS) })
   }
 
   // ---- storage -------------------------------------------------------------------------
@@ -195,7 +220,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const handoffsPending = handoffs?.pendingCount() ?? 0
     const roomUnread = rooms?.unread() ?? 0
     const attention = unread + incoming + handoffsPending + roomUnread
-    const text = `${presence?.focused() ? '🎯 ' : ''}${attention ? `Knock · ${attention} new` : `Knock · ${nearby} nearby`}`
+    const text = `${presence?.focused() ? 'Paused · ' : ''}${attention ? `Knock · ${attention} new` : `Knock · ${nearby} nearby`}`
     const key = `${text}|${attention > 0}`
     if (key !== lastStatus) {
       lastStatus = key
@@ -296,10 +321,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (now - (lastWarning.get(peerId) ?? 0) < 60000) return
     lastWarning.set(peerId, now)
     log(`ignored ${ip} claiming to be ${l.name}`)
-    notify(
-      `Ignored a device claiming to be ${l.name}`,
-      `${ip} used ${l.name}'s id but couldn't prove it. If ${l.name} reinstalled Knock Knock, remove the connection and knock again.`
-    )
+    notify('Knock Knock security', `Blocked ${ip} pretending to be ${l.name}`)
   }
 
   function address(peerId: string): { ip: string; port: number } {
@@ -377,7 +399,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         if (err) delete m.status
         else m.status = m.status === 'read' ? 'read' : 'sent'
       })
-      if (err) notify(`Not delivered to ${links[peerId]?.name ?? 'colleague'}`, err.message)
+      if (err) notify(links[peerId]?.name ?? 'Knock Knock', `Couldn't deliver: ${err.message}`)
     }
     if (ref?.threadId) await handoffs.outboxResult(ref, err)
     changed()
@@ -488,7 +510,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       delete l.myPriv
       await saveLinks()
       proven(p.id, ip, p.port)
-      notify(`Connected to ${l.name}`, `Check the code ${pairingCode(key)} matches on their screen.`)
+      notify(l.name, 'You are connected')
       return new SignedReply({ ok: true, status: 'connected', pub: l.myPub }, key, nonce)
     }
     if (l?.state === 'incoming' && (l.ip !== ip || l.port !== p.port)) throw new Error('busy')
@@ -510,7 +532,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     await saveLinks()
     peers.set(p.id, { ...p, lastSeen: Date.now(), online: true })
     changed()
-    notify(`Knock knock! ${p.name} is knocking`, 'Open the Knock Knock panel to accept or decline.')
+    notify(p.name, 'Wants to connect')
     return { ok: true, status: 'pending' }
   })
 
@@ -534,7 +556,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     await saveLinks()
     raiseProtocol(f.peerId, _body.v)
     proven(f.peerId, f.ip, f.port, f.name)
-    notify(`${l.name} let you in`, `Check the code ${pairingCode(key)} matches on their screen.`)
+    notify(l.name, 'Accepted your knock')
     return { ok: true }
   })
 
@@ -544,7 +566,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     delete links[f.peerId]
     await saveLinks()
     changed()
-    notify(`${l.name} declined your knock`)
+    notify(l.name, 'Declined your knock')
     return { ok: true }
   })
 
@@ -593,7 +615,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (viewing !== f.peerId) {
       l.unread += 1
       await saveLinks()
-      notify(l.name, message.text.length > 140 ? `${message.text.slice(0, 140)}…` : message.text)
+      notify(l.name, message.code ? `Sent ${message.code.language} code` : message.text)
     }
     changed()
     return { ok: true }
@@ -956,7 +978,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (viewing !== f.peerId) {
       l.unread += 1
       await saveLinks()
-      notify(`${l.name} sent you a file`, `${ref.name} (${formatSize(ref.size)}) is in Downloads › Knock Knock.`)
+      notify(l.name, `Sent a file: ${ref.name}`)
     }
     void handoffs.record({ peerId: f.peerId, event: 'file_received', title: ref.name, detail: formatSize(ref.size) })
     changed()
@@ -1045,6 +1067,10 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (dirty) changed()
     }, 2000)
     cleanups.add(() => clearInterval(sweep))
+    cleanups.add(() => {
+      for (const p of pending.values()) clearTimeout(p.timer)
+      pending.clear()
+    })
   })()
 }
 

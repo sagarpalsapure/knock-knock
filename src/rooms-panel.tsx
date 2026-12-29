@@ -1,8 +1,16 @@
 // Team rooms in the panel: the list on the home screen, a form to start one, and the room itself.
-import { atom, Badge, Box, Button, Checkbox, Collapsible, Heading, IconButton, Input, plugin, read, RelativeTime, Row, set, Stack, Text, Textarea } from 'orca'
-import { busy, ErrorLine, run } from './shared'
+import { atom, Box, Button, Checkbox, IconButton, Input, plugin, read, Row, set, Stack, Text, Textarea } from 'orca'
+import { busy, ChannelTile, dayLabel, Divider, EmptyLine, ErrorLine, MessageRow, run, Section, ViewHeader } from './shared'
 
-export const openRoom = atom<string | null>('openRoom', null)
+/** Slack-style channel name: "Payments squad" → payments-squad. */
+export const slug = (name: string) =>
+  name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '') || 'room'
+
+export const openRoom = atom<string | null>('openRoom', null, { persist: 'plugin' })
 const room = atom<Room | null>(null)
 const roomDraft = atom('roomDraft', '')
 const newName = atom('roomName', '')
@@ -29,99 +37,71 @@ async function closeRoom() {
   await plugin.request('room.view', { roomId: null })
 }
 
-export function RoomsSection({ rooms, colleagues }: { rooms: Room[]; colleagues: Mate[] }) {
+/** The "new channel" form: a name and who's in it. */
+export function NewChannelForm({ colleagues, onDone }: { colleagues: Mate[]; onDone: () => void }) {
   const ticked = read(newMembers)
   const picked = colleagues.filter((c) => ticked[c.peerId])
   const old = picked.filter((c) => (c.pv ?? 0) < 4)
+  if (!colleagues.length) {
+    return (
+      <Text muted size="sm">
+        Connect with someone first, then start a channel with them.
+      </Text>
+    )
+  }
   return (
-    <Stack gap="sm">
-      <Row justify="between" align="center">
-        <Heading level={3}>Team rooms</Heading>
-        {rooms.length ? <Badge tone="neutral">{String(rooms.length)}</Badge> : null}
-      </Row>
-      {rooms.map((r) => (
-        <Box key={r.id} border={r.unread ? 'accent' : true} radius="md" padding="sm">
-          <Stack gap="xs">
-            <Row justify="between" align="center">
-              <Text weight="semibold" truncate>
-                👥 {r.name}
-              </Text>
-              {r.messages[0] ? <RelativeTime at={r.messages[0].at} muted /> : null}
-            </Row>
-            <Text muted size="sm" truncate>
-              {r.messages[0] ? `${r.messages[0].mine ? 'You' : r.messages[0].author}: ${r.messages[0].text}` : `${r.members.length + 1} people · say hi`}
-            </Text>
-            <Row justify="between" align="center">
-              <Row gap="xs">
-                {r.unread ? <Badge tone="accent">{`${r.unread} new`}</Badge> : null}
-                <Text muted size="xs">
-                  {r.hub === 'me' ? 'You host it' : `Hosted by ${r.hubName}`}
-                </Text>
-              </Row>
-              <Button size="sm" icon="next" onPress={() => run('room', () => loadRoom(r.id))}>
-                Open room
-              </Button>
-            </Row>
-          </Stack>
-        </Box>
+    <Stack gap="xs">
+      <Input label="Channel name" placeholder="e.g. payments-squad" value={read(newName)} onChange={(v) => set(newName, v)} />
+      {colleagues.map((c) => (
+        <Checkbox
+          key={c.peerId}
+          label={c.name}
+          description={(c.pv ?? 0) < 4 ? 'needs Knock Knock 0.5' : c.online ? undefined : 'offline, gets it when back'}
+          checked={!!ticked[c.peerId]}
+          onChange={(v) => set(newMembers, { ...read(newMembers), [c.peerId]: v })}
+        />
       ))}
-      {colleagues.length ? (
-        <Collapsible title="Start a room" description="A group chat with colleagues you're connected to; your laptop relays it">
-          <Stack gap="xs">
-            <Input label="Room name" placeholder="e.g. Payments squad" value={read(newName)} onChange={(v) => set(newName, v)} />
-            {colleagues.map((c) => (
-              <Checkbox
-                key={c.peerId}
-                label={c.name}
-                description={(c.pv ?? 0) < 4 ? 'needs Knock Knock 0.5' : c.online ? undefined : 'offline: gets it when back'}
-                checked={!!ticked[c.peerId]}
-                onChange={(v) => set(newMembers, { ...read(newMembers), [c.peerId]: v })}
-              />
-            ))}
-            {old.length ? (
-              <Text tone="warning" size="xs">
-                {old.map((c) => c.name).join(', ')} need Knock Knock 0.5 for rooms.
-              </Text>
-            ) : null}
-            <Row justify="end">
-              <Button
-                size="sm"
-                tone="accent"
-                disabled={!read(newName).trim() || !picked.length || old.length > 0 || read(busy) === 'room.create'}
-                onPress={() =>
-                  run('room.create', async () => {
-                    await plugin.request('room.create', { name: read(newName), peerIds: picked.map((c) => c.peerId) })
-                    set(newName, '')
-                    set(newMembers, {})
-                  })
-                }
-              >
-                Create room
-              </Button>
-            </Row>
-            <Text muted size="xs">
-              Members only need a connection with you: you're the hub that passes messages on. If you leave, the room closes.
-            </Text>
-          </Stack>
-        </Collapsible>
-      ) : (
-        <Text muted size="sm">
-          Connect with colleagues first, then start a room with them.
+      {old.length ? (
+        <Text tone="warning" size="xs">
+          {old.map((c) => c.name).join(', ')} need Knock Knock 0.5 for channels.
         </Text>
-      )}
+      ) : null}
+      <Row justify="between" align="center">
+        <Text muted size="xs">
+          Your laptop relays it; members only need you.
+        </Text>
+        <Row gap="xs">
+          <Button size="sm" variant="ghost" onPress={onDone}>
+            Cancel
+          </Button>
+          <Button
+            size="sm"
+            variant="solid"
+            tone="accent"
+            disabled={!read(newName).trim() || !picked.length || old.length > 0 || read(busy) === 'room.create'}
+            onPress={() =>
+              run('room.create', async () => {
+                await plugin.request('room.create', { name: read(newName), peerIds: picked.map((c) => c.peerId) })
+                set(newName, '')
+                set(newMembers, {})
+                onDone()
+              })
+            }
+          >
+            Create
+          </Button>
+        </Row>
+      </Row>
     </Stack>
   )
 }
 
-export function RoomView({ roomId }: { roomId: string }) {
+export function RoomView({ roomId, meName }: { roomId: string; meName: string }) {
   const r = read(room)
   if (!r || r.id !== roomId) {
     return (
-      <Stack gap="sm">
-        <Button size="sm" variant="ghost" icon="collapse" onPress={() => run('room', closeRoom)}>
-          Back
-        </Button>
-        <Text muted>Loading room…</Text>
+      <Stack gap="lg">
+        <ViewHeader onBack={() => void run('room', closeRoom)} backLabel="Back to chats" lead={<ChannelTile />} title="Loading channel…" />
       </Stack>
     )
   }
@@ -131,59 +111,87 @@ export function RoomView({ roomId }: { roomId: string }) {
       if (next) set(room, next)
       set(roomDraft, '')
     })
+  const list = r.messages.slice(-80)
+  const others = r.members.filter((m) => m.peerId !== r.hub).map((m) => m.name)
   return (
-    <Stack gap="sm">
-      <Row justify="between" align="center">
-        <Row gap="xs" align="center">
-          <IconButton icon="collapse" label="Back to chats" size="sm" variant="ghost" onPress={() => run('room', closeRoom)} />
-          <Heading level={3}>👥 {r.name}</Heading>
-        </Row>
-        <IconButton icon="download" label="Export as Markdown" size="sm" variant="ghost" onPress={() => run('export', () => plugin.request('export', { roomId }))} />
-      </Row>
-      <Text muted size="xs">
-        {r.hub === 'me' ? 'You' : r.hubName} (hub), {r.members.filter((m) => m.peerId !== r.hub).map((m) => m.name).join(', ')}
-        {r.hub === 'me' ? '' : `. Messages are relayed by ${r.hubName}.`}
-      </Text>
+    <Box height="100%" direction="column" gap="md">
+      <ViewHeader
+        onBack={() => void run('room', closeRoom)}
+        backLabel="Back to chats"
+        lead={<ChannelTile />}
+        title={slug(r.name)}
+        subtitle={`${r.members.length + (r.hub === 'me' ? 1 : 0)} members · ${r.hub === 'me' ? 'you host it' : `relayed by ${r.hubName}`}`}
+        actions={
+          <>
+            <IconButton
+              icon="download"
+              label="Export as Markdown"
+              size="sm"
+              variant="ghost"
+              onPress={() => run('export', () => plugin.request('export', { roomId }))}
+            />
+            <IconButton
+              icon="close"
+              label={r.hub === 'me' ? 'Close channel' : 'Leave channel'}
+              size="sm"
+              variant="ghost"
+              onPress={() =>
+                run('room.leave', async () => {
+                  await plugin.request('room.leave', { roomId })
+                  await closeRoom()
+                })
+              }
+            />
+          </>
+        }
+      />
       <ErrorLine />
-      <Box border radius="md" padding="sm" maxHeight={520} scroll="y" background="muted">
-        {r.messages.length ? (
+      <Box grow minHeight={0} scroll="y">
+        {list.length ? (
           <Stack gap="sm">
-            {r.messages.slice(-80).map((m) => (
-              <Box key={m.id} direction="column" align={m.mine ? 'end' : 'start'}>
-                <Box padding="sm" radius="md" background={m.mine ? 'accent' : 'card'} maxWidth="85%">
-                  <Text size="sm">{m.text}</Text>
-                </Box>
-                <Text muted size="xs">
-                  {m.mine ? 'You' : m.author} · <RelativeTime at={m.at} muted />
-                </Text>
-              </Box>
-            ))}
+            {list.map((m, i) => {
+              const prev = list[i - 1]
+              const newDay = !prev || dayLabel(prev.at) !== dayLabel(m.at)
+              const compact = !newDay && !!prev && prev.author === m.author && prev.mine === m.mine && m.at - prev.at < 5 * 60000
+              return (
+                <Stack key={m.id} gap="sm">
+                  {newDay ? <Divider label={dayLabel(m.at)} /> : null}
+                  <MessageRow name={m.mine ? meName : m.author} at={m.at} compact={compact}>
+                    <Text size="sm">{m.text}</Text>
+                  </MessageRow>
+                </Stack>
+              )
+            })}
           </Stack>
         ) : (
-          <Text muted size="sm">
-            Nothing yet. Everyone in the room sees what you write here.
-          </Text>
+          <Section>
+            <EmptyLine>
+              This is the very beginning of #{slug(r.name)} with {[r.hub === 'me' ? 'you' : r.hubName, ...others].join(', ')}.
+            </EmptyLine>
+          </Section>
         )}
       </Box>
-      <Textarea label="Message the room" labelHidden rows={3} placeholder={`Message ${r.name} (Enter to send)`} value={read(roomDraft)} onChange={(v) => set(roomDraft, v)} onSubmit={() => void send()} />
-      <Row justify="between">
-        <Button
-          size="xs"
-          variant="ghost"
-          tone="danger"
-          onPress={() =>
-            run('room.leave', async () => {
-              await plugin.request('room.leave', { roomId })
-              await closeRoom()
-            })
-          }
-        >
-          {r.hub === 'me' ? 'Close room' : 'Leave room'}
-        </Button>
-        <Button size="sm" icon="next" disabled={!read(roomDraft).trim() || read(busy) === 'room.send'} onPress={() => void send()}>
-          Send
-        </Button>
-      </Row>
-    </Stack>
+      <Box shrink={false} radius="lg" padding="sm" background="muted" direction="column" gap="xs">
+        <Textarea
+          label="Message the channel"
+          labelHidden
+          rows={2}
+          placeholder={`Message #${slug(r.name)}`}
+          value={read(roomDraft)}
+          onChange={(v) => set(roomDraft, v)}
+          onSubmit={() => void send()}
+        />
+        <Row justify="end" align="center">
+          <IconButton
+            icon="next"
+            label="Send (Cmd+Enter)"
+            size="sm"
+            variant="solid"
+            disabled={!read(roomDraft).trim() || read(busy) === 'room.send'}
+            onPress={() => void send()}
+          />
+        </Row>
+      </Box>
+    </Box>
   )
 }

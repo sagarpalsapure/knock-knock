@@ -25,7 +25,7 @@ import {
   Text,
   Textarea
 } from 'orca'
-import { busy, ErrorLine, run } from './shared'
+import { Avatar, busy, EmptyLine, ErrorLine, Item, MessageRow, run, Section, ViewHeader } from './shared'
 
 export const handoffs = atom<HandoffState | null>(null)
 export const openThread = atom<string | null>('openThread', null)
@@ -165,7 +165,7 @@ function ProgressControls({ t }: { t: HandoffThread }) {
           key={p}
           size="xs"
           variant={cur === p ? 'solid' : 'ghost'}
-          tone={cur === p ? progressTone[p] === 'neutral' ? undefined : progressTone[p] : undefined}
+          tone={cur === p ? (progressTone[p] === 'neutral' ? undefined : progressTone[p]) : undefined}
           onPress={() => run(`progress:${t.id}`, async () => set(handoffs, await plugin.request('handoff.progress', { threadId: t.id, progress: p })))}
         >
           {PROGRESS_TEXT[p]}
@@ -208,7 +208,9 @@ function DiffBlock({ t, m }: { t: HandoffThread; m: HandoffMessage }) {
               icon="branch"
               disabled={!chosen || read(busy) === `apply:${m.id}`}
               onPress={() =>
-                run(`apply:${m.id}`, async () => set(handoffs, await plugin.request('handoff.applyDiff', { threadId: t.id, messageId: m.id, path: chosen! }, { timeoutMs: 60000 })))
+                run(`apply:${m.id}`, async () =>
+                  set(handoffs, await plugin.request('handoff.applyDiff', { threadId: t.id, messageId: m.id, path: chosen! }, { timeoutMs: 60000 }))
+                )
               }
             >
               {read(busy) === `apply:${m.id}` ? 'Applying…' : 'Apply'}
@@ -234,7 +236,7 @@ export function FileLine({ f }: { f: FileRef }) {
   return (
     <Row justify="between" align="center" gap="xs">
       <Text size="sm" truncate>
-        📎 {f.name}{' '}
+        {f.name}{' '}
         <Text muted size="xs">
           {formatSize(f.size)}
         </Text>
@@ -249,11 +251,11 @@ export function FileLine({ f }: { f: FileRef }) {
 }
 
 function statusBadge(t: HandoffThread) {
-  if (t.queued) return <Badge tone="warning">⏳ Queued</Badge>
-  if (t.status === 'pending' && isSnoozed(t)) return <Badge tone="neutral">{`⏰ Snoozed till ${clock(t.snoozedUntil!)}`}</Badge>
+  if (t.queued) return <Badge tone="warning">Queued</Badge>
+  if (t.status === 'pending' && isSnoozed(t)) return <Badge tone="neutral">{`Snoozed till ${clock(t.snoozedUntil!)}`}</Badge>
   if (t.autoAnswered && t.status === 'delivered') return <Badge tone="success">Auto-answered</Badge>
   if (t.status === 'pending') return <Badge tone="accent">{t.direction === 'out' ? 'New reply' : 'Needs you'}</Badge>
-  if (t.status === 'failed') return <Badge tone="danger">Not sent</Badge>
+  if (t.status === 'failed') return <Badge tone="neutral">Not sent</Badge>
   if (t.status === 'declined') return <Badge tone="neutral">Declined</Badge>
   if (t.status === 'closed') return <Badge tone="neutral">Closed</Badge>
   if (t.direction === 'in') return <Badge tone="success">With your agent</Badge>
@@ -270,7 +272,7 @@ function targetOptions(): { value: string; label: string }[] {
       value: `session:${x.sessionId}`,
       label: `${x.title}${x.workspace ? ` · ${x.workspace}` : ''}${x.state === 'working' ? ' · busy' : ''}`
     })),
-    ...a.workspaces.map((w) => ({ value: `new:${w.worktreeId}`, label: `＋ New Claude session in ${w.name}` }))
+    ...a.workspaces.map((w) => ({ value: `new:${w.worktreeId}`, label: `New Claude session in ${w.name}` }))
   ]
 }
 
@@ -289,7 +291,7 @@ function DeliverControls({ t }: { t: HandoffThread }) {
   return (
     <Stack gap="xs">
       {err ? (
-        <Text tone="danger" size="xs">
+        <Text tone="warning" size="xs">
           Could not list your sessions: {err}
         </Text>
       ) : !read(agents) ? (
@@ -330,7 +332,7 @@ function DeliverControls({ t }: { t: HandoffThread }) {
       </Row>
       <Row gap="xs" align="center">
         <Text size="xs" muted>
-          ⏰ Snooze
+          Snooze
         </Text>
         <Button size="xs" variant="ghost" onPress={() => snooze(t, Date.now() + 3600 * 1000)}>
           1 hour
@@ -404,8 +406,8 @@ export function ThreadCard({ t }: { t: HandoffThread }) {
   const replying = read(replies)[t.id] !== undefined
   const who = (m: HandoffMessage) => (m.from === 'me' ? (mine ? 'You' : 'Your side') : `${t.peerName}'s agent`)
   return (
-    <Box border={t.status === 'pending' ? 'accent' : true} radius="md" padding="sm" background="card">
-      <Stack gap="xs">
+    <Box border={t.status === 'pending' ? 'accent' : false} radius="lg" padding="md" background="muted">
+      <Stack gap="sm">
         <Row justify="between" align="center" gap="xs">
           <Row gap="xs" align="center">
             <Badge tone={kindTone[t.kind]}>{t.kind}</Badge>
@@ -415,12 +417,17 @@ export function ThreadCard({ t }: { t: HandoffThread }) {
           </Row>
           {statusBadge(t)}
         </Row>
-        <Text muted size="xs">
-          {mine ? `Handoff you sent to ${t.peerName}` : `Handoff from ${t.peerName}'s agent`}
-          {t.group?.others.length ? ` · also to ${t.group.others.join(', ')}` : ''}
-          {t.origin?.title && t.direction === 'in' ? ` · in ${t.origin.title}` : ''}
-        </Text>
-        <Box padding="sm" radius="sm" background="muted" maxHeight={200} scroll="y">
+        {t.group?.others.length || (t.origin?.title && !mine) ? (
+          <Text muted size="xs">
+            {[
+              t.group?.others.length ? `Also to ${t.group.others.join(', ')}` : null,
+              t.origin?.title && !mine ? `From their session "${t.origin.title}"` : null
+            ]
+              .filter(Boolean)
+              .join(' · ')}
+          </Text>
+        ) : null}
+        <Box padding="sm" radius="md" background="card" maxHeight={200} scroll="y">
           <Stack gap="xs">
             <Markdown content={first?.body ?? ''} />
             {(first?.files ?? []).map((f, i) => (
@@ -435,7 +442,7 @@ export function ThreadCard({ t }: { t: HandoffThread }) {
           </Button>
         ) : null}
         {later.slice(-2).map((m) => (
-          <Box key={m.id} padding="sm" radius="sm" background={m.from === 'me' ? 'accent' : 'muted'}>
+          <Box key={m.id} padding="sm" radius="md" background="card" border={m.from === 'me' ? 'accent' : false}>
             <Stack gap="xs">
               <Text muted size="xs">
                 {who(m)} · <RelativeTime at={m.at} muted />
@@ -473,16 +480,12 @@ export function ThreadCard({ t }: { t: HandoffThread }) {
             <Button size="xs" variant="ghost" icon="edit" onPress={() => set(replies, { ...read(replies), [t.id]: '' })}>
               Reply
             </Button>
-            <Button size="xs" variant="ghost" onPress={() => set(reacting, read(reacting) === `t:${t.id}` ? null : `t:${t.id}`)}>
-              😀 React
-            </Button>
             <Button size="xs" variant="ghost" icon="expand" onPress={() => set(openThread, t.id)}>
-              Full thread
+              Open
             </Button>
             <Button
               size="xs"
               variant="ghost"
-              tone="danger"
               onPress={() => run(`close:${t.id}`, async () => set(handoffs, await plugin.request('handoff.close', { threadId: t.id })))}
             >
               Close
@@ -518,7 +521,10 @@ export function HandoffForm({
         <Box grow>
           <Select
             label="Start from a template"
-            options={[{ value: 'none', label: tpls ? 'Blank' : 'Loading templates…' }, ...(tpls ?? []).map((t) => ({ value: t.id, label: `${t.builtIn ? '' : '★ '}${t.name}` }))]}
+            options={[
+              { value: 'none', label: tpls ? 'Blank' : 'Loading templates…' },
+              ...(tpls ?? []).map((t) => ({ value: t.id, label: `${t.builtIn ? '' : 'Saved: '}${t.name}` }))
+            ]}
             value={read(templatePick)}
             onChange={(v) => {
               set(templatePick, v)
@@ -592,7 +598,10 @@ export function HandoffForm({
             disabled={!read(templateName).trim() || !read(sendBody).trim()}
             onPress={() =>
               run('tpl', async () => {
-                set(templates, await plugin.request('templates.save', { name: read(templateName), kind: read(sendKind), title: read(sendTitle), body: read(sendBody) }))
+                set(
+                  templates,
+                  await plugin.request('templates.save', { name: read(templateName), kind: read(sendKind), title: read(sendTitle), body: read(sendBody) })
+                )
                 set(templateName, '')
               })
             }
@@ -646,8 +655,8 @@ export function GroupHandoff({ colleagues }: { colleagues: Colleague[] }) {
   const peerIds = colleagues.filter((c) => ticked[c.peerId]).map((c) => c.peerId)
   const all = peerIds.length === colleagues.length
   return (
-    <Collapsible title="Handoff to several colleagues" description="Each one gets it in their chat with you and decides on their own">
-      <Stack gap="xs">
+    <Section title="HAND OFF TO SEVERAL PEOPLE">
+      <Box paddingX="sm" direction="column" gap="sm">
         <Row justify="between" align="center">
           <Text size="sm" weight="medium">
             To
@@ -671,8 +680,8 @@ export function GroupHandoff({ colleagues }: { colleagues: Colleague[] }) {
           oldNames={colleagues.filter((c) => ticked[c.peerId] && (c.pv ?? 0) < 4).map((c) => c.name)}
           onSent={() => set(sendTo, {})}
         />
-      </Stack>
-    </Collapsible>
+      </Box>
+    </Section>
   )
 }
 
@@ -683,7 +692,7 @@ export function PeerSettings({ peerId, name, onDisconnect }: { peerId: string; n
   const list = read(notes)[peerId] ?? []
   return (
     <Stack gap="xs">
-      <Collapsible title="Shared notes" description={`${list.length} note${list.length === 1 ? '' : 's'} you and ${name} both keep; both agents can read them`}>
+      <Collapsible title={`Shared notes${list.length ? ` (${list.length})` : ''}`}>
         <Stack gap="xs">
           {list.length ? (
             <Box maxHeight={200} scroll="y">
@@ -716,10 +725,10 @@ export function PeerSettings({ peerId, name, onDisconnect }: { peerId: string; n
           />
         </Stack>
       </Collapsible>
-      <Collapsible title="Share a session's context" description={`One of your sessions writes a summary of what it's doing and sends it to ${name}`}>
+      <Collapsible title="Share a session's context">
         <ShareContext peerId={peerId} name={name} />
       </Collapsible>
-      <Collapsible title="Settings" description="Handoff permission, auto-answer and connection">
+      <Collapsible title="Permissions">
         <Stack gap="xs">
           <Switch
             label={`Let ${name}'s agent send me handoffs`}
@@ -728,7 +737,7 @@ export function PeerSettings({ peerId, name, onDisconnect }: { peerId: string; n
           />
           <AutoAnswer peerId={peerId} name={name} />
           <Row>
-            <Button size="xs" variant="ghost" tone="danger" onPress={onDisconnect}>
+            <Button size="xs" variant="outline" onPress={onDisconnect}>
               Disconnect from {name}
             </Button>
           </Row>
@@ -739,7 +748,9 @@ export function PeerSettings({ peerId, name, onDisconnect }: { peerId: string; n
 }
 
 function sessionOptions() {
-  return (read(agents)?.agents ?? []).filter((a) => a.kind === 'chat').map((a) => ({ value: a.sessionId, label: `${a.title}${a.workspace ? ` · ${a.workspace}` : ''}` }))
+  return (read(agents)?.agents ?? [])
+    .filter((a) => a.kind === 'chat')
+    .map((a) => ({ value: a.sessionId, label: `${a.title}${a.workspace ? ` · ${a.workspace}` : ''}` }))
 }
 
 function ShareContext({ peerId, name }: { peerId: string; name: string }) {
@@ -807,9 +818,9 @@ function AutoAnswer({ peerId, name }: { peerId: string; name: string }) {
 }
 
 const BOARD_COLS: { key: HandoffProgress; title: string }[] = [
-  { key: 'todo', title: '📥 To do' },
-  { key: 'doing', title: '🔧 In progress' },
-  { key: 'done', title: '✅ Done' }
+  { key: 'todo', title: 'To do' },
+  { key: 'doing', title: 'In progress' },
+  { key: 'done', title: 'Done' }
 ]
 
 /** Task handoffs, both ways, by progress. */
@@ -819,66 +830,61 @@ export function Board({ onOpen }: { onOpen: (peerId: string) => void }) {
   const col = (t: HandoffThread): HandoffProgress => (t.status === 'closed' ? 'done' : (t.progress ?? 'todo'))
   if (!tasks.length) {
     return (
-      <Text muted size="sm">
-        No tasks yet. Hand a colleague's agent a task (or get one) and it shows here, moving from To do to Done as their agent reports progress.
-      </Text>
+      <Section title="TASKS">
+        <EmptyLine>No tasks yet. Hand a colleague's agent a task (or get one) and it moves from To do to Done here as their agent reports progress.</EmptyLine>
+      </Section>
     )
   }
   return (
-    <Stack gap="md">
+    <Stack gap="lg">
       {BOARD_COLS.map((c) => {
         const list = tasks.filter((t) => col(t) === c.key)
         return (
-          <Stack key={c.key} gap="xs">
-            <Row justify="between" align="center">
-              <Heading level={3}>{c.title}</Heading>
-              <Badge tone={c.key === 'done' ? 'success' : c.key === 'doing' ? 'warning' : 'neutral'}>{String(list.length)}</Badge>
-            </Row>
+          <Section
+            key={c.key}
+            title={c.title.toUpperCase()}
+            note={<Badge tone={c.key === 'done' ? 'success' : c.key === 'doing' ? 'warning' : 'neutral'}>{String(list.length)}</Badge>}
+          >
             {list.length ? (
               list.slice(0, c.key === 'done' ? 15 : 50).map((t) => (
-                <Box key={t.id} border radius="md" padding="sm">
-                  <Stack gap="xs">
-                    <Row justify="between" align="center" gap="xs">
-                      <Text weight="semibold" truncate>
-                        {t.title}
-                      </Text>
-                      {statusBadge(t)}
-                    </Row>
-                    <Text muted size="xs">
-                      {t.direction === 'out' ? `You → ${t.peerName}` : `${t.peerName} → you`} · <RelativeTime at={t.updatedAt} muted />
-                      {t.progressNote ? ` · ${t.progressNote}` : ''}
+                <Item key={t.id}>
+                  <Row justify="between" align="center" gap="xs">
+                    <Text weight="semibold" truncate>
+                      {t.title}
                     </Text>
-                    <Row gap="xs" wrap>
-                      {t.direction === 'in' && t.wasDelivered && t.status !== 'closed'
-                        ? BOARD_COLS.filter((x) => x.key !== c.key).map((x) => (
-                            <Button
-                              key={x.key}
-                              size="xs"
-                              variant="ghost"
-                              onPress={() => run(`progress:${t.id}`, async () => set(handoffs, await plugin.request('handoff.progress', { threadId: t.id, progress: x.key })))}
-                            >
-                              {`→ ${PROGRESS_TEXT[x.key]}`}
-                            </Button>
-                          ))
-                        : null}
-                      <Button size="xs" variant="ghost" icon="next" onPress={() => onOpen(t.peerId)}>
-                        Open chat
-                      </Button>
-                    </Row>
-                  </Stack>
-                </Box>
+                    {statusBadge(t)}
+                  </Row>
+                  <Text muted size="xs">
+                    {t.direction === 'out' ? `You → ${t.peerName}` : `${t.peerName} → you`} · <RelativeTime at={t.updatedAt} muted />
+                    {t.progressNote ? ` · ${t.progressNote}` : ''}
+                  </Text>
+                  <Row gap="xs" wrap>
+                    {t.direction === 'in' && t.wasDelivered && t.status !== 'closed'
+                      ? BOARD_COLS.filter((x) => x.key !== c.key).map((x) => (
+                          <Button
+                            key={x.key}
+                            size="xs"
+                            variant="outline"
+                            onPress={() =>
+                              run(`progress:${t.id}`, async () => set(handoffs, await plugin.request('handoff.progress', { threadId: t.id, progress: x.key })))
+                            }
+                          >
+                            {PROGRESS_TEXT[x.key]}
+                          </Button>
+                        ))
+                      : null}
+                    <Button size="xs" variant="ghost" icon="next" onPress={() => onOpen(t.peerId)}>
+                      Open chat
+                    </Button>
+                  </Row>
+                </Item>
               ))
             ) : (
-              <Text muted size="xs">
-                Nothing here.
-              </Text>
+              <EmptyLine>Nothing here.</EmptyLine>
             )}
-          </Stack>
+          </Section>
         )
       })}
-      <Text muted size="xs">
-        Agents move their own cards with knock_progress; you can move tasks you were given.
-      </Text>
     </Stack>
   )
 }
@@ -889,61 +895,78 @@ export function ThreadView({ threadId }: { threadId: string }) {
   const t = s?.threads.find((x) => x.id === threadId)
   if (!t) {
     return (
-      <Stack gap="sm">
-        <Button size="sm" variant="ghost" icon="collapse" onPress={() => set(openThread, null)}>
-          Back
-        </Button>
-        <Text muted>This thread is gone.</Text>
+      <Stack gap="lg">
+        <ViewHeader onBack={() => set(openThread, null)} title="Thread" />
+        <Section>
+          <EmptyLine>This thread is gone.</EmptyLine>
+        </Section>
       </Stack>
     )
   }
   const open = t.status !== 'closed' && t.status !== 'declined'
   return (
-    <Stack gap="sm">
-      <Row justify="between" align="center">
-        <Row gap="xs" align="center">
-          <IconButton icon="collapse" label={`Back to ${t.peerName}`} size="sm" variant="ghost" onPress={() => set(openThread, null)} />
-          <Heading level={3}>{t.title}</Heading>
-        </Row>
-        <Row gap="xs" align="center">
-          {statusBadge(t)}
-          <IconButton
-            icon="download"
-            label="Export as Markdown"
-            size="sm"
-            variant="ghost"
-            onPress={() => run('export', () => plugin.request('export', { threadId: t.id }))}
-          />
-        </Row>
-      </Row>
-      <Text muted size="xs">
-        {t.direction === 'out' ? `You → ${t.peerName}` : `${t.peerName} → you`} · {t.kind} · {t.id}
-        {t.group?.others.length ? ` · also to ${t.group.others.join(', ')}` : ''}
-      </Text>
-      <ErrorLine />
-      {t.status === 'pending' ? <DeliverControls t={t} /> : null}
-      <Box border radius="md" padding="sm" maxHeight={460} scroll="y" background="muted">
-        <Stack gap="sm">
+    <Box height="100%" direction="column" gap="md">
+      <Box shrink={false} direction="column" gap="sm">
+        <ViewHeader
+          onBack={() => set(openThread, null)}
+          backLabel={`Back to ${t.peerName}`}
+          lead={<Avatar name={t.peerName} size={36} />}
+          title={t.title}
+          subtitle={`${t.direction === 'out' ? `You → ${t.peerName}` : `${t.peerName} → you`} · ${t.kind}${t.group?.others.length ? ` · also to ${t.group.others.join(', ')}` : ''}`}
+          actions={
+            <>
+              {statusBadge(t)}
+              <IconButton
+                icon="download"
+                label="Export as Markdown"
+                size="sm"
+                variant="ghost"
+                onPress={() => run('export', () => plugin.request('export', { threadId: t.id }))}
+              />
+            </>
+          }
+        />
+        <ErrorLine />
+        {t.status === 'pending' ? (
+          <Section title="DELIVER">
+            <DeliverControls t={t} />
+          </Section>
+        ) : null}
+      </Box>
+      <Box grow minHeight={0} scroll="y">
+        <Stack gap="md">
           {t.messages.map((m) => (
-            <Box key={m.id} padding="sm" radius="md" background={m.from === 'me' ? 'accent' : 'card'}>
-              <Stack gap="xs">
-                <Text muted size="xs">
-                  {m.from === 'me' ? 'Your side' : `${t.peerName}'s agent`} · <RelativeTime at={m.at} muted />
-                  {m.from === 'them' ? (m.delivered ? ' · delivered' : m.dismissed ? ' · not delivered' : ' · waiting') : ''}
-                </Text>
+            <MessageRow
+              key={m.id}
+              name={m.from === 'me' ? 'Your agent' : `${t.peerName}'s agent`}
+              at={m.at}
+              bot
+              meta={m.from === 'them' ? (m.delivered ? 'delivered' : m.dismissed ? 'not delivered' : 'waiting') : undefined}
+            >
+              <Box padding="sm" radius="md" background="muted" direction="column" gap="xs">
                 <Markdown content={m.body} />
                 {(m.files ?? []).map((f, i) => (
                   <FileLine key={`${m.id}-${i}`} f={f} />
                 ))}
                 {m.diff ? <DiffBlock t={t} m={m} /> : null}
-              </Stack>
-            </Box>
+              </Box>
+            </MessageRow>
           ))}
         </Stack>
       </Box>
-      {t.kind === 'task' ? <ProgressControls t={t} /> : null}
-      {open ? <ReplyBox t={t} /> : null}
-    </Stack>
+      <Box shrink={false} direction="column" gap="sm">
+        {t.kind === 'task' ? (
+          <Section title="PROGRESS">
+            <ProgressControls t={t} />
+          </Section>
+        ) : null}
+        {open ? (
+          <Box radius="lg" padding="sm" background="muted">
+            <ReplyBox t={t} />
+          </Box>
+        ) : null}
+      </Box>
+    </Box>
   )
 }
 
@@ -958,12 +981,12 @@ const HISTORY_TEXT: Record<HistoryEventKind, string> = {
   they_closed: 'Closed by them',
   replied: '↗ You replied',
   reply_received: '↘ They replied',
-  file_sent: '📎 You sent a file',
-  file_received: '📎 You received a file',
-  progress: '📋 You updated progress',
-  they_progress: '📋 They updated progress',
-  diff_applied: '🔀 You applied their diff',
-  auto_answered: '🤖 Auto-answered their question'
+  file_sent: 'You sent a file',
+  file_received: 'You received a file',
+  progress: 'You updated progress',
+  they_progress: 'They updated progress',
+  diff_applied: 'You applied their diff',
+  auto_answered: 'Auto-answered their question'
 }
 
 /** Who handed off what, newest first. Double-click a row to open its thread. */
@@ -974,10 +997,11 @@ export function HistoryTab({ colleagues }: { colleagues: { peerId: string; name:
   for (const c of colleagues) names.set(c.peerId, c.name)
   const options = [{ value: 'all', label: 'Everyone' }, ...[...names].map(([value, label]) => ({ value, label }))]
   return (
-    <Stack gap="sm">
-      <Row justify="between" align="end" gap="xs">
+    <Section title="HISTORY" note={<IconButton icon="refresh" label="Refresh" size="sm" variant="ghost" onPress={() => run('history', loadHistory)} />}>
+      <Row align="end" gap="xs">
         <Select
           label="Colleague"
+          labelHidden
           options={options}
           value={read(historyPeer)}
           onChange={(v) => {
@@ -985,7 +1009,6 @@ export function HistoryTab({ colleagues }: { colleagues: { peerId: string; name:
             void loadHistory()
           }}
         />
-        <IconButton icon="refresh" label="Refresh" size="sm" variant="ghost" onPress={() => run('history', loadHistory)} />
       </Row>
       <ErrorLine />
       <Table
@@ -1016,6 +1039,6 @@ export function HistoryTab({ colleagues }: { colleagues: { peerId: string; name:
       <Text muted size="xs">
         Double-click a row to open its thread. Your agent can read this too (knock_history).
       </Text>
-    </Stack>
+    </Section>
   )
 }

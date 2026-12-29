@@ -69,7 +69,7 @@ export function setupArchive(src: ArchiveSources) {
     const lines = [`${h} ${t.kind}: ${t.title}`, '', `${t.direction === 'out' ? `You → ${t.peerName}` : `${t.peerName} → you`} · ${t.id} · ${t.status}${t.progress ? ` · ${t.progress}` : ''}`, '']
     for (const m of t.messages) {
       lines.push(`**${m.from === 'me' ? 'Your side' : `${t.peerName}'s agent`}** · ${stamp(m.at)}`, '', m.body, '')
-      for (const f of m.files ?? []) lines.push(`- 📎 ${f.name}${f.path ? ` (${f.path})` : ''}`)
+      for (const f of m.files ?? []) lines.push(`- File: ${f.name}${f.path ? ` (${f.path})` : ''}`)
       if (m.diff) lines.push('```diff', m.diff.text, '```', '')
     }
     return lines.join('\n')
@@ -111,7 +111,7 @@ export function setupArchive(src: ArchiveSources) {
     if (m.deleted) return `- ${stamp(m.at)} **${who}**: _deleted_`
     const quote = m.replyTo ? `> ${m.replyTo.text.split('\n')[0]}\n  ` : ''
     if (m.code) return `- ${stamp(m.at)} **${who}**:\n\n\`\`\`${m.code.language}\n${m.text}\n\`\`\`\n`
-    if (m.file) return `- ${stamp(m.at)} **${who}**: 📎 ${m.file.name}${m.file.path ? ` (${m.file.path})` : ''}`
+    if (m.file) return `- ${stamp(m.at)} **${who}**: File: ${m.file.name}${m.file.path ? ` (${m.file.path})` : ''}`
     return `- ${stamp(m.at)} **${who}**: ${quote}${m.text.replace(/\n/g, '\n  ')}${m.edited ? ' _(edited)_' : ''}`
   }
 
@@ -140,13 +140,13 @@ export function setupArchive(src: ArchiveSources) {
     const theirsDone = threads.filter((t) => t.direction === 'out' && t.progress === 'done' && t.updatedAt >= since)
     const theirsDoing = threads.filter((t) => t.direction === 'out' && t.progress === 'doing')
     const lines: string[] = []
-    if (waiting.length) lines.push(`📨 ${waiting.length} handoff${waiting.length > 1 ? 's' : ''} waiting for you: ${waiting.slice(0, 3).map((t) => `"${t.title}" from ${t.peerName}`).join(', ')}${waiting.length > 3 ? '…' : ''}`)
-    if (mineOpen.length) lines.push(`📋 ${mineOpen.length} task${mineOpen.length > 1 ? 's' : ''} on your board not done yet`)
-    if (theirsDone.length) lines.push(`✅ Done for you: ${theirsDone.map((t) => `"${t.title}" by ${t.peerName}`).join(', ')}`)
-    if (theirsDoing.length) lines.push(`🔧 In progress for you: ${theirsDoing.map((t) => `"${t.title}" (${t.peerName})`).join(', ')}`)
-    if (snoozedDue.length) lines.push(`⏰ ${snoozedDue.length} snoozed handoff${snoozedDue.length > 1 ? 's' : ''} come back today`)
+    if (waiting.length) lines.push(`${waiting.length} handoff${waiting.length > 1 ? 's' : ''} waiting for you: ${waiting.slice(0, 3).map((t) => `"${t.title}" from ${t.peerName}`).join(', ')}${waiting.length > 3 ? '…' : ''}`)
+    if (mineOpen.length) lines.push(`${mineOpen.length} task${mineOpen.length > 1 ? 's' : ''} on your board not done yet`)
+    if (theirsDone.length) lines.push(`Done for you: ${theirsDone.map((t) => `"${t.title}" by ${t.peerName}`).join(', ')}`)
+    if (theirsDoing.length) lines.push(`In progress for you: ${theirsDoing.map((t) => `"${t.title}" (${t.peerName})`).join(', ')}`)
+    if (snoozedDue.length) lines.push(`${snoozedDue.length} snoozed handoff${snoozedDue.length > 1 ? 's' : ''} come back today`)
     const unread = src.unread()
-    if (unread) lines.push(`💬 ${unread} unread message${unread > 1 ? 's' : ''}`)
+    if (unread) lines.push(`${unread} unread message${unread > 1 ? 's' : ''}`)
     const sent = count(['sent'])
     const got = count(['received'])
     const files = count(['file_sent', 'file_received'])
@@ -166,7 +166,7 @@ export function setupArchive(src: ArchiveSources) {
     digest = buildDigest()
     await orca.storage.set('digest', digest as never)
     src.changed()
-    if (!src.focused()) src.notify('☀️ Knock Knock digest', digest.lines.slice(0, 3).join('\n'))
+    if (!src.focused()) src.notify('Catch up', digest.lines.slice(0, 2).join(' · '))
   }
 
   // ---- auto-clean ---------------------------------------------------------------------------------

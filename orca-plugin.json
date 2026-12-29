@@ -3,13 +3,56 @@
   "id": "knock-knock",
   "name": "Knock Knock",
   "version": "0.5.0",
-  "description": "Knock on a nearby laptop and start chatting, then let your Claude sessions hand tasks, diffs and context to your colleague's. Chat with read ticks, reactions and replies, team rooms, a shared task board, focus mode, and warnings when you both edit the same file. Your colleague approves every handoff before it reaches their agent. Nothing leaves your local network.",
+  "description": "Knock on a nearby laptop and start chatting, then let your Claude sessions hand tasks, diffs and context to your colleague's. One Slack-style inbox for people and channels, read ticks, reactions and replies, a shared task board, pause notifications, and a heads-up when you both edit the same file. Your colleague approves every handoff before it reaches their agent. Nothing leaves your local network.",
   "license": "MIT",
   "author": {
     "name": "Sagar Palsapure",
     "url": "https://github.com/sagarpalsapure"
   },
   "repository": "https://github.com/sagarpalsapure/knock-knock",
+  "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.png",
+    "alt": "Knock Knock: the inbox with a knock request, conversations and a channel, next to a chat where an agent handoff sits in the timeline"
+  },
+  "screenshots": [
+    {
+      "path": "assets/screenshot-home.png",
+      "alt": "Home: a knock request with Accept and Decline, filters, and one inbox of people and channels with unread counts",
+      "caption": "One inbox for your team",
+      "theme": "dark"
+    },
+    {
+      "path": "assets/screenshot-convo.png",
+      "alt": "A conversation with Asha: a message, a task handed off to her agent with progress, and her agent's answer to a question",
+      "caption": "Hand work to their agent, right in the chat",
+      "theme": "dark"
+    },
+    {
+      "path": "assets/screenshot-tasks.png",
+      "alt": "Tasks: To do, In progress and Done sections with handed-off tasks and their status",
+      "caption": "Follow handoffs from To do to Done",
+      "theme": "dark"
+    },
+    {
+      "path": "assets/screenshot-room.png",
+      "alt": "The payments-squad channel with messages from three people and the message box at the bottom",
+      "caption": "Channels for the whole team",
+      "theme": "dark"
+    },
+    {
+      "path": "assets/screenshot-activity.png",
+      "alt": "Activity: a catch-up summary and a table of who handed off what",
+      "caption": "Catch up in one glance",
+      "theme": "dark"
+    },
+    {
+      "path": "assets/screenshot-details.png",
+      "alt": "Conversation details: end-to-end encrypted, the check code, their agents, shared notes and permissions",
+      "caption": "Private by design",
+      "theme": "dark"
+    }
+  ],
   "engines": {
     "orca": ">=1.4.276"
   },
