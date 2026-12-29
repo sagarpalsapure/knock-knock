@@ -6,6 +6,7 @@ import {
   Box,
   Button,
   Callout,
+  CodeView,
   Collapsible,
   EmptyState,
   Heading,
@@ -15,6 +16,7 @@ import {
   read,
   RelativeTime,
   Row,
+  Select,
   Separator,
   set,
   Spinner,
@@ -27,13 +29,31 @@ import {
   type PanelContext
 } from 'orca'
 import { busy, error, ErrorLine, message, run } from './shared'
-import { ColleagueTools, handoffs, HandoffsTab, loadAgents, loadNotes, openThread, pendingCount, ThreadView } from './handoffs-panel'
+import {
+  ColleagueTools,
+  FileLine,
+  handoffs,
+  HandoffsTab,
+  HistoryTab,
+  loadAgents,
+  loadHistory,
+  loadNotes,
+  openThread,
+  pendingCount,
+  ThreadView,
+  type Colleague
+} from './handoffs-panel'
 
 const lan = atom<LanState | null>(null)
 /** Open chat's peer id, or null for the home list. Keyed so a hot reload keeps it. */
 const openChat = atom<string | null>('openChat', null)
 const messages = atom<ChatMessage[]>([])
 const draft = atom('draft', '')
+/** 'message' = plain message; otherwise the snippet's language. */
+const snippetLang = atom('snippetLang', 'message')
+const langOf = () => (read(snippetLang) === 'message' ? '' : read(snippetLang))
+const filePath = atom('filePath', '')
+const LANGS = ['text', 'typescript', 'javascript', 'python', 'sql', 'json', 'bash', 'go', 'java', 'kotlin', 'swift', 'rust', 'ruby', 'php', 'yaml', 'html', 'css', 'markdown', 'diff']
 const address = atom('address', '')
 const tab = atom('tab', 'people', { persist: 'plugin' })
 async function openChatWith(peerId: string): Promise<void> {
@@ -55,9 +75,20 @@ async function send(): Promise<void> {
   const peerId = read(openChat)
   const text = read(draft).trim()
   if (!peerId || !text) return
+  const language = langOf()
   await run('send', async () => {
-    set(messages, await plugin.request('chat.send', { peerId, text }))
+    set(messages, await plugin.request('chat.send', { peerId, text: read(draft), ...(language ? { language } : {}) }))
     set(draft, '')
+  })
+}
+
+async function sendFile(): Promise<void> {
+  const peerId = read(openChat)
+  const path = read(filePath).trim()
+  if (!peerId || !path) return
+  await run('file', async () => {
+    set(messages, await plugin.request('chat.sendFile', { peerId, path }, { timeoutMs: 120000 }))
+    set(filePath, '')
   })
 }
 
@@ -68,6 +99,9 @@ export function setup(ctx: PanelContext): void {
       const before = pendingCount(read(handoffs))
       set(handoffs, h)
       if (pendingCount(h) > before) void loadAgents()
+    }),
+    plugin.on('history.changed', () => {
+      if (read(tab) === 'history') void loadHistory().catch(() => {})
     }),
     plugin.on('notes.changed', ({ peerId }) => {
       if (read(openChat) === peerId) void loadNotes(peerId).catch(() => {})
@@ -89,6 +123,7 @@ export function setup(ctx: PanelContext): void {
     .request('state.get')
     .then((s) => set(lan, s))
     .catch((e) => set(error, message(e)))
+  if (read(tab) === 'history') void loadHistory().catch(() => {})
   const peerId = read(openChat)
   if (peerId) void openChatWith(peerId).catch((e) => set(error, message(e)))
   ctx.signal.addEventListener('abort', () => {
@@ -121,6 +156,11 @@ function PeerRow({ peer, link }: { peer: LanPeer; link: LanLink | undefined }) {
           {peer.ip}:{peer.port}
         </Text>
         {link?.code ? <CodeLine code={link.code} state={link.state} /> : null}
+        {link?.state === 'connected' && !link.encrypted ? (
+          <Text muted size="xs">
+            Messages are signed but not encrypted until {peer.name} updates to Knock Knock 0.4.
+          </Text>
+        ) : null}
         {peer.outdated && !link ? (
           <Text muted size="xs">
             They need Knock Knock 0.3 or later before you can connect.
@@ -162,6 +202,15 @@ function PeerRow({ peer, link }: { peer: LanPeer; link: LanLink | undefined }) {
 }
 
 /** Both screens show the same code only if nobody sits between the two laptops. */
+function SecurityBadge({ link }: { link: LanLink }) {
+  if (link.state !== 'connected') return null
+  return link.encrypted ? (
+    <Badge tone="success">🔒 Encrypted</Badge>
+  ) : (
+    <Badge tone="warning">Signed, not encrypted</Badge>
+  )
+}
+
 function CodeLine({ code, state }: { code: string; state: LinkState }) {
   return (
     <Text muted size="xs">
@@ -321,16 +370,29 @@ function Chat({ s, peerId }: { s: LanState; peerId: string }) {
         </Row>
         {stateBadge(link, !!peer?.online)}
       </Row>
-      {link?.code ? <CodeLine code={link.code} state={link.state} /> : null}
+      <Row gap="xs" align="center">
+        {link ? <SecurityBadge link={link} /> : null}
+        {link?.code ? <CodeLine code={link.code} state={link.state} /> : null}
+      </Row>
       <ErrorLine />
       <Box border radius="md" padding="sm" maxHeight={360} scroll="y" background="muted">
         {list.length ? (
           <Stack gap="sm">
             {list.map((m) => (
               <Box key={m.id} direction="column" align={m.from === 'me' ? 'end' : 'start'}>
-                <Box padding="sm" radius="md" background={m.from === 'me' ? 'accent' : 'card'} maxWidth="85%">
-                  <Text size="sm">{m.text}</Text>
-                </Box>
+                {m.code ? (
+                  <Box maxWidth="100%">
+                    <CodeView code={m.text} language={m.code.language} label={m.code.language} maxHeight="md" lineNumbers />
+                  </Box>
+                ) : m.file ? (
+                  <Box padding="sm" radius="md" background={m.from === 'me' ? 'accent' : 'card'} maxWidth="85%">
+                    <FileLine f={m.file} />
+                  </Box>
+                ) : (
+                  <Box padding="sm" radius="md" background={m.from === 'me' ? 'accent' : 'card'} maxWidth="85%">
+                    <Text size="sm">{m.text}</Text>
+                  </Box>
+                )}
                 <Text muted size="xs">
                   {m.from === 'me' ? 'You' : name} · <RelativeTime at={m.at} muted />
                 </Text>
@@ -345,14 +407,21 @@ function Chat({ s, peerId }: { s: LanState; peerId: string }) {
       </Box>
       {connected ? (
         <Stack gap="xs">
+          <Select
+            label="Send as"
+            labelHidden
+            options={[{ value: 'message', label: 'Message' }, ...LANGS.map((l) => ({ value: l, label: `Code snippet · ${l}` }))]}
+            value={read(snippetLang)}
+            onChange={(v) => set(snippetLang, v)}
+          />
           <Textarea
             label="Message"
             labelHidden
-            rows={3}
-            placeholder={`Message ${name} (Enter to send)`}
+            rows={langOf() ? 8 : 3}
+            placeholder={langOf() ? 'Paste code, then press Send' : `Message ${name} (Enter to send)`}
             value={read(draft)}
             onChange={(v) => set(draft, v)}
-            onSubmit={() => void send()}
+            onSubmit={langOf() ? undefined : () => void send()}
           />
           <Row justify="between" align="center">
             <Button size="xs" variant="ghost" tone="danger" onPress={() => run('drop', async () => { set(lan, await plugin.request('link.disconnect', { peerId })); await closeChat() })}>
@@ -368,7 +437,28 @@ function Chat({ s, peerId }: { s: LanState; peerId: string }) {
           Not connected. Go back and press Knock to talk again.
         </Text>
       )}
-      {connected ? <ColleagueTools peerId={peerId} name={name} /> : null}
+      {connected ? (
+        <Collapsible title="Send a file" description={link?.encrypted ? 'Up to 8 MB, encrypted on the way' : `${name} needs Knock Knock 0.4 for files`}>
+          <Row gap="xs" align="end">
+            <Box grow>
+              <Input
+                label="File path"
+                placeholder="~/Desktop/report.pdf"
+                value={read(filePath)}
+                onChange={(v) => set(filePath, v)}
+                onSubmit={() => void sendFile()}
+              />
+            </Box>
+            <Button size="sm" icon="upload" disabled={!link?.encrypted || !read(filePath).trim() || read(busy) === 'file'} onPress={() => void sendFile()}>
+              {read(busy) === 'file' ? 'Sending…' : 'Send'}
+            </Button>
+          </Row>
+          <Text muted size="xs">
+            Tip: in Finder, select the file and press ⌥⌘C to copy its path. It lands in their Downloads › Knock Knock folder.
+          </Text>
+        </Collapsible>
+      ) : null}
+      {connected ? <ColleagueTools peerId={peerId} name={name} encrypted={!!link?.encrypted} /> : null}
     </Stack>
   )
 }
@@ -381,6 +471,9 @@ export default function Panel() {
   const peerId = read(openChat)
   if (peerId) return <Chat s={s} peerId={peerId} />
   const waiting = pendingCount(read(handoffs))
+  const colleagues: Colleague[] = s.links
+    .filter((l) => l.state === 'connected')
+    .map((l) => ({ peerId: l.peerId, name: l.name, online: l.online, encrypted: l.encrypted }))
   return (
     <Tabs
       label="Knock Knock"
@@ -388,13 +481,17 @@ export default function Panel() {
       onChange={(v) => {
         set(tab, v)
         if (v === 'handoffs') void loadAgents()
+        if (v === 'history') void loadHistory().catch(() => {})
       }}
     >
       <Tab value="people" label="People" icon="link">
         <Home s={s} />
       </Tab>
       <Tab value="handoffs" label={waiting ? `Handoffs (${waiting})` : 'Handoffs'} icon="agent">
-        <HandoffsTab />
+        <HandoffsTab colleagues={colleagues} />
+      </Tab>
+      <Tab value="history" label="History" icon="calendar">
+        <HistoryTab colleagues={colleagues} />
       </Tab>
     </Tabs>
   )

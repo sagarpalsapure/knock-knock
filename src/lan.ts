@@ -11,16 +11,23 @@
 import { createSocket, type Socket } from 'node:dgram'
 import { createServer, request, type IncomingMessage, type Server } from 'node:http'
 import { networkInterfaces } from 'node:os'
-import { parseSigned, signRequest, signResponse, verifyResponse, type ParsedSigned } from './secure'
+import { newNonce, parseSigned, requestAad, responseAad, seal, signRequest, signResponse, unseal, verifyResponse, type ParsedSigned } from './secure'
 
 export const APP = 'knock-knock'
-/** 2: link keys and signed requests (v0.3). Peers below this can't be knocked. */
-export const PROTOCOL = 2
+/** 2: link keys and signed requests (v0.3). 3: sealed (encrypted) bodies (v0.4). */
+export const PROTOCOL = 3
+/** Peers below this can't be knocked. */
+export const MIN_PROTOCOL = 2
+/** Peers at or above this get encrypted bodies. */
+export const SEAL_PROTOCOL = 3
 export const DISCOVERY_PORT = 47821
 export const PREFERRED_HTTP_PORT = 47820
 export const BEACON_MS = 3000
 export const PEER_TTL_MS = 10000
 const MAX_BODY = 64 * 1024
+/** Paths that carry files. Only signed requests reach their handlers, but the body is read first. */
+const BIG_BODY = 20 * 1024 * 1024
+const BIG_PATHS = new Set(['/file', '/handoff'])
 
 export type Beacon = {
   app: typeof APP
@@ -40,7 +47,7 @@ export type PeerSeen = { id: string; name: string; host: string; ip: string; por
 export type Handler = (body: Record<string, unknown>, from: { ip: string }) => Promise<unknown>
 
 /** A verified request: who signed it, from where, and the key that checked it. */
-export type SignedFrom = { peerId: string; ip: string; port: number; name: string; pub: string | null }
+export type SignedFrom = { peerId: string; ip: string; port: number; name: string; pub: string | null; sealed: boolean }
 export type SignedHandler = (body: Record<string, unknown>, from: SignedFrom) => Promise<unknown>
 /** Returns the link key for a signed request, or null to refuse it (unknown peer, bad signature, replay). */
 export type Authenticator = (req: { method: string; path: string; ip: string; signed: ParsedSigned; raw: string }) => string | null
@@ -139,13 +146,13 @@ export function parseBeacon(buf: Buffer): Beacon | null {
   return null
 }
 
-function readBody(req: IncomingMessage): Promise<string> {
+function readBody(req: IncomingMessage, limit = MAX_BODY): Promise<string> {
   return new Promise((resolve, reject) => {
     let size = 0
     const chunks: Buffer[] = []
     req.on('data', (c: Buffer) => {
       size += c.length
-      if (size > MAX_BODY) {
+      if (size > limit) {
         reject(new Error('too_large'))
         req.destroy()
         return
@@ -205,7 +212,7 @@ export async function postJsonRaw(ip: string, port: number, path: string, body: 
   return a
 }
 
-export type Signer = { key: string; from: string; to: string; port: number; name: string; pub?: string }
+export type Signer = { key: string; from: string; to: string; port: number; name: string; pub?: string; /** Encrypt the body (peer speaks protocol 3). */ seal?: boolean }
 
 /** The address a signed request is bound to: the one the sender dialled. */
 export const destOf = (ip: string, port: number) => `${normaliseIp(ip)}:${port}`
@@ -222,13 +229,24 @@ export async function signedPost(
   signer: Signer,
   timeoutMs = 5000
 ): Promise<Record<string, unknown>> {
-  const data = JSON.stringify(body)
-  const headers = signRequest({ ...signer, dest: destOf(ip, port), method: 'POST', path, body: data })
+  const nonce = newNonce()
+  const plainText = JSON.stringify(body)
+  const data = signer.seal ? JSON.stringify({ sealed: seal(signer.key, plainText, requestAad(path, nonce)) }) : plainText
+  const { seal: _seal, ...signIn } = signer
+  const headers = signRequest({ ...signIn, dest: destOf(ip, port), method: 'POST', path, body: data }, Date.now(), nonce)
   const a = await post(ip, port, path, data, headers as unknown as Record<string, string>, timeoutMs)
-  const ok = verifyResponse(signer.key, path, headers['x-kk-nonce'], a.status, a.text, a.headers['x-kk-sig'])
-  if (a.status >= 300) throw new PeerError(String(a.json.error ?? `HTTP ${a.status}`), a.status, ok)
+  const ok = verifyResponse(signer.key, path, nonce, a.status, a.text, a.headers['x-kk-sig'])
+  let json = a.json
+  if (ok && typeof json.sealed === 'string') {
+    try {
+      json = JSON.parse(unseal(signer.key, json.sealed, responseAad(path, nonce))) as Record<string, unknown>
+    } catch {
+      throw new PeerError('bad_response_seal', a.status, false)
+    }
+  }
+  if (a.status >= 300) throw new PeerError(String(json.error ?? `HTTP ${a.status}`), a.status, ok)
   if (!ok) throw new PeerError('bad_response_signature', a.status, false)
-  return a.json
+  return json
 }
 
 export class LanNode {
@@ -284,9 +302,12 @@ export class LanNode {
     const server = createServer(async (req, res) => {
       let signKey: string | null = null
       let signNonce = ''
+      let sealReply = false
       const path = (req.url ?? '').split('?')[0]
       const send = (status: number, body: unknown) => {
-        const text = JSON.stringify(body)
+        const plainText = JSON.stringify(body)
+        // Answer an encrypted request encrypted, refusals included.
+        const text = sealReply && signKey ? JSON.stringify({ sealed: seal(signKey, plainText, responseAad(path, signNonce)) }) : plainText
         const headers: Record<string, string> = { 'content-type': 'application/json' }
         if (signKey) headers['x-kk-sig'] = signResponse(signKey, path, signNonce, status, text)
         res.writeHead(status, headers)
@@ -299,7 +320,7 @@ export class LanNode {
       const signedHandler = this.signedHandlers.get(path)
       if (!handler && !signedHandler) return send(404, { error: 'unknown_path' })
       try {
-        const text = await readBody(req)
+        const text = await readBody(req, BIG_PATHS.has(path) ? BIG_BODY : MAX_BODY)
         let signedFrom: SignedFrom | null = null
         if (signedHandler) {
           const parsed = parseSigned(req.headers)
@@ -311,10 +332,20 @@ export class LanNode {
           if (!parsed || !key) return send(401, { error: 'bad_signature' })
           signKey = key
           signNonce = parsed.nonce
-          signedFrom = { peerId: parsed.from, ip, port: parsed.port, name: parsed.name, pub: parsed.pub }
+          signedFrom = { peerId: parsed.from, ip, port: parsed.port, name: parsed.name, pub: parsed.pub, sealed: false }
         }
-        const body = text ? JSON.parse(text) : {}
+        let body = text ? JSON.parse(text) : {}
         if (!body || typeof body !== 'object') return send(400, { error: 'bad_json' })
+        if (signedFrom && signKey && typeof body.sealed === 'string') {
+          try {
+            body = JSON.parse(unseal(signKey, body.sealed, requestAad(path, signNonce)))
+          } catch {
+            return send(400, { error: 'bad_seal' })
+          }
+          if (!body || typeof body !== 'object') return send(400, { error: 'bad_json' })
+          signedFrom.sealed = true
+          sealReply = true
+        }
         const out = signedHandler ? await signedHandler(body, signedFrom!) : await handler!(body, { ip })
         if (out instanceof SignedReply) {
           signKey = out.key

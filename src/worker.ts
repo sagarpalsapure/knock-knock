@@ -12,15 +12,18 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import { hostname, userInfo } from 'node:os'
 import type { OrcaWorkerApi } from 'orca/worker'
+import { checkWire, readForSend, reveal, saveIncoming, formatSize } from './files'
 import { setupHandoffs } from './handoffs'
 import {
   isLocalNetwork,
   lanAddresses,
   LanNode,
+  MIN_PROTOCOL,
   PEER_TTL_MS,
   PeerError,
   PREFERRED_HTTP_PORT,
   PROTOCOL,
+  SEAL_PROTOCOL,
   postJson,
   postJsonRaw,
   signedPost,
@@ -46,6 +49,8 @@ type StoredLink = {
   /** Kept only while our knock waits for an answer. */
   myPriv?: string
   theirPub?: string
+  /** Their protocol, raised only on signed evidence or at the knock; 3+ means encrypted. */
+  pv?: number
 }
 
 const MAX_MESSAGES = 300
@@ -111,7 +116,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         // A linked peer always shows the name and address it proved, never a beacon's.
         return l
           ? { ...p, name: l.name, ip: l.ip, port: l.port, online: isOnline(p), outdated: false }
-          : { ...p, online: isOnline(p), outdated: (p.v ?? 0) < PROTOCOL }
+          : { ...p, online: isOnline(p), outdated: (p.v ?? 0) < MIN_PROTOCOL }
       })
       .filter((p) => p.online || links[p.id])
       .sort((a, b) => a.name.localeCompare(b.name))
@@ -123,7 +128,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         since: l.since,
         unread: l.unread,
         online: isOnline(peers.get(l.peerId)),
-        code: l.key ? pairingCode(l.key) : null
+        code: l.key ? pairingCode(l.key) : null,
+        encrypted: (l.pv ?? 0) >= SEAL_PROTOCOL
       }))
       .sort((a, b) => b.since - a.since)
     return {
@@ -165,7 +171,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   function signer(l: StoredLink, withPub = false): Signer {
     if (!l.key || !node.port) throw new Error('Not connected to that Orca.')
-    return { key: l.key, from: selfId, to: l.peerId, port: node.port, name: me().name, pub: withPub ? l.myPub : undefined }
+    return { key: l.key, from: selfId, to: l.peerId, port: node.port, name: me().name, pub: withPub ? l.myPub : undefined, seal: (l.pv ?? 0) >= SEAL_PROTOCOL }
   }
 
   /** Beacons and /hello: hints only. */
@@ -193,6 +199,16 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!wasOnline || prev?.name !== p.name) changed()
   }
 
+  /** Their protocol only ever goes up, and only from signed data or the knock itself. */
+  function raiseProtocol(peerId: string, v: unknown) {
+    const l = links[peerId]
+    const n = Number(v)
+    if (!l || !Number.isInteger(n) || n <= (l.pv ?? 0) || n > 99) return
+    l.pv = n
+    void saveLinks()
+    changed()
+  }
+
   /** A signed request or answer proved this peer is at this address. */
   function proven(peerId: string, ip: string, port: number, name?: string) {
     const l = links[peerId]
@@ -215,8 +231,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (now - (lastVerify.get(peerId) ?? 0) < VERIFY_EVERY_MS) return
     lastVerify.set(peerId, now)
     try {
-      const res = await signedPost(ip, port, '/verify', { challenge: randomBytes(16).toString('hex') }, signer(l), 3000)
+      const res = await signedPost(ip, port, '/verify', { challenge: randomBytes(16).toString('hex'), v: PROTOCOL }, signer(l), 3000)
       if (res.id !== peerId) return
+      raiseProtocol(peerId, res.v)
       proven(peerId, ip, port, typeof res.name === 'string' ? res.name.slice(0, 80) : undefined)
       log(`${l.name} moved to ${ip}:${port} (verified)`)
     } catch {
@@ -283,6 +300,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   function connectedOnly(f: SignedFrom): StoredLink {
     const l = links[f.peerId]
     if (!l || l.state !== 'connected') throw new Error('not_connected')
+    if (f.sealed) raiseProtocol(f.peerId, SEAL_PROTOCOL)
+    // Once a colleague has sent encrypted, plaintext from them is refused: no quiet downgrade.
+    else if ((l.pv ?? 0) >= SEAL_PROTOCOL) throw new Error('must_encrypt')
     proven(f.peerId, f.ip, f.port, f.name)
     return l
   }
@@ -305,6 +325,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         return fn(body, f.peerId)
       }),
     peerName: (peerId) => links[peerId]?.name ?? peers.get(peerId)?.name ?? '',
+    encrypted: (peerId) => (links[peerId]?.pv ?? 0) >= SEAL_PROTOCOL,
     me,
     notify,
     log,
@@ -340,7 +361,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       // Both pressed Knock. Accept their key only from the address we knocked.
       if (ip !== l.ip || p.port !== l.port || !l.myPriv || !l.myPub) throw new Error('busy')
       const key = deriveLinkKey(l.myPriv, pub, selfId, p.id, l.myPub)
-      Object.assign(l, { state: 'connected', key, theirPub: pub, since: Date.now() })
+      Object.assign(l, { state: 'connected', key, theirPub: pub, since: Date.now(), pv: Math.max(l.pv ?? 0, p.v ?? 0) })
       delete l.myPriv
       await saveLinks()
       proven(p.id, ip, p.port)
@@ -360,7 +381,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       unread: l?.unread ?? 0,
       key: deriveLinkKey(kp.priv, pub, selfId, p.id, kp.pub),
       myPub: kp.pub,
-      theirPub: pub
+      theirPub: pub,
+      pv: p.v
     }
     await saveLinks()
     peers.set(p.id, { ...p, lastSeen: Date.now(), online: true })
@@ -387,6 +409,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     Object.assign(l, { state: 'connected', key, theirPub: f.pub, since: Date.now() })
     delete l.myPriv
     await saveLinks()
+    raiseProtocol(f.peerId, _body.v)
     proven(f.peerId, f.ip, f.port, f.name)
     notify(`${l.name} let you in`, `Check the code ${pairingCode(key)} matches on their screen.`)
     return { ok: true }
@@ -411,9 +434,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { ok: true }
   })
 
-  node.handleSigned('/verify', async (_body, f) => {
+  node.handleSigned('/verify', async (body, f) => {
     connectedOnly(f)
-    return { ok: true, id: selfId, name: me().name }
+    raiseProtocol(f.peerId, body.v)
+    return { ok: true, id: selfId, name: me().name, v: PROTOCOL }
   })
 
   node.handleSigned('/message', async (body, f) => {
@@ -421,6 +445,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     const m = body.message as Record<string, unknown> | undefined
     if (!m || typeof m.id !== 'string' || typeof m.text !== 'string' || !m.text.trim()) throw new Error('bad_message')
     const message: ChatMessage = { id: m.id.slice(0, 64), from: 'them', text: m.text.slice(0, MAX_TEXT), at: Date.now() }
+    const code = m.code as Record<string, unknown> | undefined
+    if (code && typeof code.language === 'string') message.code = { language: code.language.replace(/[^\w+#.-]/g, '').slice(0, 20) || 'text' }
     await appendChat(f.peerId, message)
     if (viewing !== f.peerId) {
       l.unread += 1
@@ -438,7 +464,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (existing?.state === 'incoming') return accept(peerId)
     if (existing?.state === 'outgoing') return state()
     const peer = peers.get(peerId)
-    if (peer && (peer.v ?? 0) < PROTOCOL) throw new Error(`${peer.name} needs to update Knock Knock to 0.3 or later first.`)
+    if (peer && (peer.v ?? 0) < MIN_PROTOCOL) throw new Error(`${peer.name} needs to update Knock Knock to 0.3 or later first.`)
     const { ip, port } = address(peerId)
     const kp = newKeyPair()
     const nonce = randomBytes(16).toString('hex')
@@ -446,6 +472,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       v: 2,
       peerId,
       name: peer?.name ?? 'Orca',
+      pv: peer?.v,
       state: 'outgoing',
       ip,
       port,
@@ -483,7 +510,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   async function accept(peerId: string): Promise<LanState> {
     const l = links[peerId]
     if (!l || l.state !== 'incoming') return state()
-    await signedPost(l.ip, l.port, '/accept', {}, signer(l, true))
+    await signedPost(l.ip, l.port, '/accept', { v: PROTOCOL }, signer(l, true))
     l.state = 'connected'
     l.since = Date.now()
     await saveLinks()
@@ -550,25 +577,73 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     return changed()
   })
-  orca.panels.handle('chat.send', async ({ peerId, text }) => {
-    const l = links[peerId]
-    if (!l || l.state !== 'connected') throw new Error('Not connected to that Orca.')
-    const clean = String(text).trim().slice(0, MAX_TEXT)
-    if (!clean) return readChat(peerId)
-    const message: ChatMessage = { id: randomUUID(), from: 'me', text: clean, at: Date.now() }
+  async function sendSigned(l: StoredLink, path: string, body: Record<string, unknown>, timeoutMs?: number) {
     try {
-      await signedPost(l.ip, l.port, '/message', { message: { id: message.id, text: clean } }, signer(l))
+      return await signedPost(l.ip, l.port, path, body, signer(l), timeoutMs)
     } catch (e) {
       // Only a refusal signed with the link key may end the connection.
       if (e instanceof PeerError && e.signed && e.message === 'not_connected') {
-        delete links[peerId]
+        delete links[l.peerId]
         await saveLinks()
         changed()
         throw new Error('They are no longer connected. Press Knock to ask again.')
       }
+      if (e instanceof PeerError && e.message === 'unknown_path') throw new Error(`${l.name} needs Knock Knock 0.4 or later for this.`)
       throw new Error(`Not delivered: ${(e as Error).message}`)
     }
+  }
+
+  orca.panels.handle('chat.send', async ({ peerId, text, language }) => {
+    const l = links[peerId]
+    if (!l || l.state !== 'connected') throw new Error('Not connected to that Orca.')
+    const lang = typeof language === 'string' ? language.replace(/[^\w+#.-]/g, '').slice(0, 20) : ''
+    // Code keeps its indentation; plain messages are trimmed.
+    const clean = (lang ? String(text).replace(/^\s*\n/, '').trimEnd() : String(text).trim()).slice(0, MAX_TEXT)
+    if (!clean.trim()) return readChat(peerId)
+    const message: ChatMessage = { id: randomUUID(), from: 'me', text: clean, at: Date.now() }
+    if (lang) message.code = { language: lang }
+    await sendSigned(l, '/message', { message: { id: message.id, text: clean, ...(lang ? { code: { language: lang } } : {}) } })
     return appendChat(peerId, message)
+  })
+
+  orca.panels.handle('chat.sendFile', async ({ peerId, path }) => {
+    const l = links[peerId]
+    if (!l || l.state !== 'connected') throw new Error('Not connected to that Orca.')
+    if ((l.pv ?? 0) < SEAL_PROTOCOL) throw new Error(`${l.name} needs Knock Knock 0.4 or later to receive files.`)
+    const paths = String(path).split('\n').map((p) => p.trim()).filter(Boolean)
+    if (!paths.length) throw new Error('Enter the path of a file, like ~/Desktop/report.pdf')
+    const { wire, refs } = await readForSend(paths)
+    let list = await readChat(peerId)
+    for (let i = 0; i < wire.length; i++) {
+      const message: ChatMessage = { id: randomUUID(), from: 'me', text: refs[i].name, at: Date.now(), file: refs[i] }
+      await sendSigned(l, '/file', { message: { id: message.id, file: wire[i] } }, 60000)
+      list = await appendChat(peerId, message)
+      void handoffs.record({ peerId, event: 'file_sent', title: refs[i].name, detail: formatSize(refs[i].size) })
+    }
+    return list
+  })
+
+  orca.panels.handle('file.reveal', async ({ path }) => {
+    await reveal(String(path))
+    return { ok: true as const }
+  })
+
+  node.handleSigned('/file', async (body, f) => {
+    const l = connectedOnly(f)
+    if (!f.sealed) throw new Error('must_encrypt')
+    const m = body.message as Record<string, unknown> | undefined
+    if (!m || typeof m.id !== 'string') throw new Error('bad_message')
+    const ref = await saveIncoming([l.name], checkWire(m.file))
+    const message: ChatMessage = { id: m.id.slice(0, 64), from: 'them', text: ref.name, at: Date.now(), file: ref }
+    await appendChat(f.peerId, message)
+    if (viewing !== f.peerId) {
+      l.unread += 1
+      await saveLinks()
+      notify(`${l.name} sent you a file`, `${ref.name} (${formatSize(ref.size)}) is in Downloads › Knock Knock.`)
+    }
+    void handoffs.record({ peerId: f.peerId, event: 'file_received', title: ref.name, detail: formatSize(ref.size) })
+    changed()
+    return { ok: true }
   })
 
   orca.commands.register('knock-knock.status', () => {
@@ -619,8 +694,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     // so this is the proof they need to update our address; a beacon alone never is.
     for (const l of Object.values(links)) {
       if (l.state !== 'connected' || !node.port) continue
-      void signedPost(l.ip, l.port, '/verify', { hello: true }, signer(l), 3000)
+      void signedPost(l.ip, l.port, '/verify', { hello: true, v: PROTOCOL }, signer(l), 3000)
         .then((res) => {
+          if (res.id === l.peerId) raiseProtocol(l.peerId, res.v)
           if (res.id === l.peerId) proven(l.peerId, l.ip, l.port, typeof res.name === 'string' ? res.name.slice(0, 80) : undefined)
         })
         .catch(() => {})

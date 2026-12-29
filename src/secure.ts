@@ -7,6 +7,8 @@
 // body), so it can't be replayed or relayed to another address. Every answer to
 // a signed request is signed back, bound to that request's nonce.
 import {
+  createCipheriv,
+  createDecipheriv,
   createHash,
   createHmac,
   createPrivateKey,
@@ -98,9 +100,10 @@ function safeEqualHex(a: string, b: string): boolean {
   return timingSafeEqual(Buffer.from(a, 'hex'), Buffer.from(b, 'hex'))
 }
 
-export function signRequest(i: SignInput, now = Date.now()): SignedHeaders {
+export const newNonce = () => randomBytes(16).toString('hex')
+
+export function signRequest(i: SignInput, now = Date.now(), nonce = newNonce()): SignedHeaders {
   const ts = String(now)
-  const nonce = randomBytes(16).toString('hex')
   const headers: SignedHeaders = {
     'x-kk-from': i.from,
     'x-kk-to': i.to,
@@ -181,3 +184,33 @@ export class NonceCache {
     return true
   }
 }
+
+// ---- encryption (protocol 3) ----------------------------------------------------------------
+// Bodies are sealed with AES-256-GCM under a key derived from the link key. The signature is
+// made over the sealed body, so nothing can be read or changed on the way.
+
+export function sealKey(linkKey: string): Buffer {
+  return Buffer.from(hkdfSync('sha256', Buffer.from(linkKey, 'hex'), Buffer.from('knock-knock seal v1'), Buffer.from('body'), 32))
+}
+
+/** base64(iv | ciphertext | tag); `aad` binds it to one request or answer. */
+export function seal(linkKey: string, plaintext: string, aad: string): string {
+  const iv = randomBytes(12)
+  const c = createCipheriv('aes-256-gcm', sealKey(linkKey), iv)
+  c.setAAD(Buffer.from(aad))
+  const ct = Buffer.concat([c.update(plaintext, 'utf8'), c.final()])
+  return Buffer.concat([iv, ct, c.getAuthTag()]).toString('base64')
+}
+
+/** Throws when the box was not sealed with this key and aad. */
+export function unseal(linkKey: string, box: string, aad: string): string {
+  const buf = Buffer.from(box, 'base64')
+  if (buf.length < 28) throw new Error('bad_seal')
+  const d = createDecipheriv('aes-256-gcm', sealKey(linkKey), buf.subarray(0, 12))
+  d.setAAD(Buffer.from(aad))
+  d.setAuthTag(buf.subarray(buf.length - 16))
+  return Buffer.concat([d.update(buf.subarray(12, buf.length - 16)), d.final()]).toString('utf8')
+}
+
+export const requestAad = (path: string, nonce: string) => `KK3-REQ\n${path}\n${nonce}`
+export const responseAad = (path: string, nonce: string) => `KK3-RESP\n${path}\n${nonce}`

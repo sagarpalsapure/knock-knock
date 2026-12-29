@@ -3,7 +3,8 @@
 // It can also knock on you: `node tools/fake-peer.ts Asha --ask [--only "Your Name"]`.
 // Handoffs: it answers every handoff it receives after 1.5 s, as a colleague's agent would.
 // `--handoff` makes it send you one handoff once you are connected.
-// Speaks protocol 2: X25519 knock, then every request and answer signed with the link key.
+// Speaks protocol 3: X25519 knock, then every request and answer signed with the link key and,
+// when the other side is on 0.4+, encrypted.
 import { randomBytes, randomUUID } from 'node:crypto'
 import { registerHooks } from 'node:module'
 import { hostname } from 'node:os'
@@ -24,12 +25,12 @@ const only = onlyAt > 0 ? process.argv[onlyAt + 1] : null
 const id = randomUUID()
 const host = `${hostname().replace(/\.local$/, '')}-fake`
 const peers = new Map<string, PeerSeen>()
-type Link = { ip: string; port: number; state: string; name: string; key?: string; myPub: string; myPriv?: string; theirPub?: string }
+type Link = { ip: string; port: number; state: string; name: string; key?: string; myPub: string; myPriv?: string; theirPub?: string; pv?: number }
 const links = new Map<string, Link>()
 const nonces = new NonceCache()
 let node: InstanceType<typeof LanNode>
 const from = () => ({ id, name, host, port: node.port, v: PROTOCOL })
-const signer = (peerId: string, l: Link, withPub = false): Signer => ({ key: l.key!, from: id, to: peerId, port: node.port!, name, pub: withPub ? l.myPub : undefined })
+const signer = (peerId: string, l: Link, withPub = false): Signer => ({ key: l.key!, from: id, to: peerId, port: node.port!, name, pub: withPub ? l.myPub : undefined, seal: (l.pv ?? 0) >= 3 })
 
 function connected(l: Link, peerId: string) {
   l.state = 'connected'
@@ -41,7 +42,7 @@ function connected(l: Link, peerId: string) {
 async function knock(p: PeerSeen) {
   const kp = newKeyPair()
   const nonce = randomBytes(16).toString('hex')
-  const l: Link = { ip: p.ip, port: p.port, state: 'outgoing', name: p.name, myPub: kp.pub, myPriv: kp.priv }
+  const l: Link = { ip: p.ip, port: p.port, state: 'outgoing', name: p.name, myPub: kp.pub, myPriv: kp.priv, pv: p.v }
   links.set(p.id, l)
   const a = await postJsonRaw(p.ip, p.port, '/connect', { from: from(), pub: kp.pub, nonce })
   console.log(`knocked on ${p.name}:`, a.json.status ?? a.json.error)
@@ -92,7 +93,7 @@ node.handle('/hello', async (b, { ip }) => {
   return { ok: true, from: from() }
 })
 node.handle('/connect', async (b, { ip }) => {
-  const p = b.from as { id: string; name: string; port: number }
+  const p = b.from as { id: string; name: string; port: number; v?: number }
   if (!isPublicKey(b.pub) || typeof b.nonce !== 'string') throw new Error('bad_knock')
   const existing = links.get(p.id)
   if (existing?.state === 'connected') {
@@ -107,11 +108,11 @@ node.handle('/connect', async (b, { ip }) => {
     return new SignedReply({ ok: true, status: 'connected', pub: existing.myPub }, existing.key, b.nonce)
   }
   const kp = newKeyPair()
-  const l: Link = { ip, port: p.port, state: 'incoming', name: p.name, myPub: kp.pub, theirPub: b.pub, key: deriveLinkKey(kp.priv, b.pub, id, p.id, kp.pub) }
+  const l: Link = { ip, port: p.port, state: 'incoming', name: p.name, pv: p.v, myPub: kp.pub, theirPub: b.pub, key: deriveLinkKey(kp.priv, b.pub, id, p.id, kp.pub) }
   links.set(p.id, l)
   console.log(`${p.name} is knocking (code ${pairingCode(l.key!)}); accepting in 2 s`)
   setTimeout(() => {
-    signedPost(l.ip, l.port, '/accept', {}, signer(p.id, l, true))
+    signedPost(l.ip, l.port, '/accept', { v: PROTOCOL }, signer(p.id, l, true))
       .then(() => connected(l, p.id))
       .catch((e) => console.log('accept failed', e.message))
   }, 2000)
@@ -123,6 +124,7 @@ node.handle('/cancel', async (b) => {
 })
 node.handleSigned('/accept', async (_b, f) => {
   const l = links.get(f.peerId)
+  if (l && Number(_b.v) > (l.pv ?? 0)) l.pv = Number(_b.v)
   if (!l || l.state !== 'outgoing' || !l.myPriv || !f.pub) throw new Error('no_knock')
   l.key = deriveLinkKey(l.myPriv, f.pub, id, f.peerId, l.myPub)
   l.theirPub = f.pub
@@ -142,7 +144,8 @@ node.handleSigned('/disconnect', async (_b, f) => {
 node.handleSigned('/verify', async (_b, f) => {
   const l = live(f.peerId)
   Object.assign(l, { ip: f.ip, port: f.port })
-  return { ok: true, id, name }
+  if (f.sealed) l.pv = Math.max(l.pv ?? 0, 3)
+  return { ok: true, id, name, v: PROTOCOL }
 })
 
 async function handoffTo(peerId: string, l: Link) {
@@ -179,10 +182,16 @@ node.handleSigned('/note', async (b, f) => {
   console.log(`note from ${live(f.peerId).name}: ${(b.note as { text: string }).text}`)
   return { ok: true }
 })
+node.handleSigned('/file', async (b, f) => {
+  const l = live(f.peerId)
+  const file = (b.message as { file: { name: string; size: number } }).file
+  console.log(`file from ${l.name}: ${file.name} (${file.size} bytes, ${f.sealed ? 'encrypted' : 'NOT encrypted'})`)
+  return { ok: true }
+})
 node.handleSigned('/message', async (b, f) => {
   const l = live(f.peerId)
   const text = String((b.message as { text: string }).text)
-  console.log(`${l.name}: ${text}`)
+  console.log(`${l.name}${f.sealed ? ' 🔒' : ''}: ${text}`)
   setTimeout(() => {
     void signedPost(l.ip, l.port, '/message', { message: { id: randomUUID(), text: `👋 ${name} got: "${text}"` } }, signer(f.peerId, l))
       .catch((e) => console.log('reply failed', e.message))

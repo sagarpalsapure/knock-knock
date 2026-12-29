@@ -5,6 +5,7 @@ import {
   Box,
   Button,
   Callout,
+  Checkbox,
   Collapsible,
   EmptyState,
   Heading,
@@ -21,6 +22,7 @@ import {
   set,
   Stack,
   Switch,
+  Table,
   Text,
   Textarea
 } from 'orca'
@@ -38,6 +40,46 @@ const noteDraft = atom('noteDraft', '')
 const sendKind = atom<HandoffKind>('sendKind', 'context')
 const sendTitle = atom('sendTitle', '')
 const sendBody = atom('sendBody', '')
+const sendFiles = atom('sendFiles', '')
+/** Colleagues ticked in the group form. */
+const sendTo = atom<Record<string, boolean>>('sendTo', {})
+export const historyRows = atom<HistoryEvent[] | null>(null)
+const historyPeer = atom('historyPeer', 'all')
+
+export type Colleague = { peerId: string; name: string; online: boolean; encrypted: boolean }
+
+const KIND_OPTIONS = [
+  { value: 'context', label: 'Context: background to keep in mind' },
+  { value: 'task', label: 'Task: please do this' },
+  { value: 'question', label: 'Question: please answer' },
+  { value: 'update', label: 'Update: status news' }
+]
+
+export async function loadHistory(): Promise<void> {
+  const peerId = read(historyPeer) === 'all' ? null : read(historyPeer)
+  set(historyRows, await plugin.request('history.get', { peerId }))
+}
+
+export function FileLine({ f }: { f: FileRef }) {
+  return (
+    <Row justify="between" align="center" gap="xs">
+      <Text size="sm" truncate>
+        📎 {f.name} <Text muted size="xs">{formatSize(f.size)}</Text>
+      </Text>
+      {f.path ? (
+        <Button size="xs" variant="ghost" icon="folder" onPress={() => run('reveal', () => plugin.request('file.reveal', { path: f.path! }))}>
+          Show in Finder
+        </Button>
+      ) : null}
+    </Row>
+  )
+}
+
+export function formatSize(n: number): string {
+  if (n < 1024) return `${n} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
+  return `${(n / 1024 / 1024).toFixed(1)} MB`
+}
 
 const kindTone: Record<HandoffKind, 'accent' | 'neutral' | 'warning' | 'success'> = {
   task: 'accent',
@@ -164,6 +206,14 @@ function PendingCard({ t }: { t: HandoffThread }) {
         <Box padding="sm" radius="sm" background="muted" maxHeight={220} scroll="y">
           <Markdown content={fresh.map((m) => m.body).join('\n\n---\n\n') || '(no new text)'} />
         </Box>
+        {fresh.flatMap((m) => m.files ?? []).map((f, i) => (
+          <FileLine key={`f-${i}`} f={f} />
+        ))}
+        {t.group?.others.length ? (
+          <Text muted size="xs">
+            Also sent to {t.group.others.join(', ')}
+          </Text>
+        ) : null}
         {t.error ? (
           <Text tone="warning" size="xs">
             {t.error}
@@ -175,7 +225,7 @@ function PendingCard({ t }: { t: HandoffThread }) {
   )
 }
 
-export function HandoffsTab() {
+export function HandoffsTab({ colleagues }: { colleagues: Colleague[] }) {
   const s = read(handoffs)
   if (!s) return <Text muted>Loading handoffs…</Text>
   const pending = s.threads.filter((t) => t.status === 'pending')
@@ -209,6 +259,11 @@ export function HandoffsTab() {
           ))}
         </List>
       ) : null}
+      {colleagues.length ? (
+        <Collapsible title="New handoff" description="Send a task, context or files to one colleague or several">
+          <SendHandoffForm colleagues={colleagues} />
+        </Collapsible>
+      ) : null}
       {!s.threads.length ? (
         <EmptyState
           icon="agent"
@@ -219,8 +274,9 @@ export function HandoffsTab() {
       <Collapsible title="How handoffs work" description="Your colleague stays in control">
         <Stack gap="xs">
           <Text size="sm">
-            Claude sessions you start in Orca get Knock Knock tools: knock_send, knock_reply, knock_read_thread, knock_notes. Ask
-            yours to "hand this to Asha's Claude with full context".
+            Claude sessions you start in Orca get Knock Knock tools: knock_send, knock_reply, knock_read_thread, knock_notes,
+            knock_history. Ask yours to "hand this to Asha's Claude with full context", "send the spec to everyone", or "what did
+            Ravi hand me this week?".
           </Text>
           <Text size="sm">
             Nothing reaches anyone's agent until that person picks a session and presses Deliver. Every delivery is labelled as
@@ -264,6 +320,11 @@ export function ThreadView({ threadId }: { threadId: string }) {
         {t.direction === 'out' ? `You → ${t.peerName}` : `${t.peerName} → you`} · {t.kind} · {t.id}
         {t.origin?.title ? ` · your session: ${t.origin.title}` : ''}
       </Text>
+      {t.group?.others.length ? (
+        <Text muted size="xs">
+          Group handoff · also sent to {t.group.others.join(', ')}
+        </Text>
+      ) : null}
       <ErrorLine />
       {t.status === 'pending' ? <DeliverControls t={t} /> : null}
       <Box border radius="md" padding="sm" maxHeight={420} scroll="y" background="muted">
@@ -276,6 +337,9 @@ export function ThreadView({ threadId }: { threadId: string }) {
                   {m.from === 'them' ? (m.delivered ? ' · delivered' : m.dismissed ? ' · not delivered' : ' · waiting') : ''}
                 </Text>
                 <Markdown content={m.body} />
+                {(m.files ?? []).map((f, i) => (
+                  <FileLine key={`${m.id}-${i}`} f={f} />
+                ))}
               </Stack>
             </Box>
           ))}
@@ -321,7 +385,7 @@ export function ThreadView({ threadId }: { threadId: string }) {
 }
 
 /** Inside a colleague's chat: handoff permission, a send form, and the shared notes. */
-export function ColleagueTools({ peerId, name }: { peerId: string; name: string }) {
+export function ColleagueTools({ peerId, name, encrypted }: { peerId: string; name: string; encrypted: boolean }) {
   const s = read(handoffs)
   const allow = s?.prefs[peerId]?.allow !== false
   const list = read(notes)[peerId] ?? []
@@ -365,40 +429,156 @@ export function ColleagueTools({ peerId, name }: { peerId: string; name: string 
           />
         </Stack>
       </Collapsible>
-      <Collapsible title="Send a handoff" description={`Give ${name}'s agent a task or context yourself`}>
-        <Stack gap="xs">
-          <Select
-            label="Type"
-            options={[
-              { value: 'context', label: 'Context: background to keep in mind' },
-              { value: 'task', label: 'Task: please do this' },
-              { value: 'question', label: 'Question: please answer' },
-              { value: 'update', label: 'Update: status news' }
-            ]}
-            value={read(sendKind)}
-            onChange={(v) => set(sendKind, v as HandoffKind)}
-          />
-          <Input label="Title" value={read(sendTitle)} onChange={(v) => set(sendTitle, v)} />
-          <Textarea label="Details" rows={4} value={read(sendBody)} onChange={(v) => set(sendBody, v)} />
-          <Button
-            size="sm"
-            icon="upload"
-            disabled={!read(sendTitle).trim() || !read(sendBody).trim() || read(busy) === 'handoff'}
-            onPress={() =>
-              run('handoff', async () => {
-                set(
-                  handoffs,
-                  await plugin.request('handoff.send', { peerId, kind: read(sendKind), title: read(sendTitle), body: read(sendBody) })
-                )
-                set(sendTitle, '')
-                set(sendBody, '')
-              })
-            }
-          >
-            Send handoff
-          </Button>
-        </Stack>
+      <Collapsible title="Send a handoff" description={`Give ${name}'s agent a task, context or files yourself`}>
+        <SendHandoffForm colleagues={[{ peerId, name, online: true, encrypted }]} fixed={peerId} />
       </Collapsible>
+    </Stack>
+  )
+}
+
+/** Send form: one fixed colleague (in a chat) or a pick of several (Handoffs tab). */
+function SendHandoffForm({ colleagues, fixed }: { colleagues: Colleague[]; fixed?: string }) {
+  const ticked = read(sendTo)
+  const peerIds = fixed ? [fixed] : colleagues.filter((c) => ticked[c.peerId]).map((c) => c.peerId)
+  const hasFiles = !!read(sendFiles).trim()
+  const blocked = hasFiles ? colleagues.filter((c) => peerIds.includes(c.peerId) && !c.encrypted).map((c) => c.name) : []
+  return (
+    <Stack gap="xs">
+      {fixed ? null : (
+        <Stack gap="xs">
+          <Row justify="between" align="center">
+            <Text size="sm" weight="medium">
+              To
+            </Text>
+            <Button
+              size="xs"
+              variant="ghost"
+              onPress={() => {
+                const all = peerIds.length === colleagues.length
+                set(sendTo, all ? {} : Object.fromEntries(colleagues.map((c) => [c.peerId, true])))
+              }}
+            >
+              {peerIds.length === colleagues.length ? 'None' : 'Everyone'}
+            </Button>
+          </Row>
+          {colleagues.map((c) => (
+            <Checkbox
+              key={c.peerId}
+              label={c.name}
+              description={c.online ? undefined : 'offline'}
+              checked={!!ticked[c.peerId]}
+              onChange={(v) => set(sendTo, { ...read(sendTo), [c.peerId]: v })}
+            />
+          ))}
+        </Stack>
+      )}
+      <Select label="Type" options={KIND_OPTIONS} value={read(sendKind)} onChange={(v) => set(sendKind, v as HandoffKind)} />
+      <Input label="Title" value={read(sendTitle)} onChange={(v) => set(sendTitle, v)} />
+      <Textarea label="Details (Markdown; put code in ``` blocks)" rows={4} value={read(sendBody)} onChange={(v) => set(sendBody, v)} />
+      <Textarea
+        label="Attach files (optional)"
+        rows={2}
+        placeholder={'One path per line, e.g. ~/Desktop/spec.pdf'}
+        value={read(sendFiles)}
+        onChange={(v) => set(sendFiles, v)}
+      />
+      {blocked.length ? (
+        <Text tone="warning" size="xs">
+          {blocked.join(', ')} need Knock Knock 0.4 to receive files.
+        </Text>
+      ) : null}
+      <Button
+        size="sm"
+        icon="upload"
+        disabled={!peerIds.length || !read(sendTitle).trim() || !read(sendBody).trim() || blocked.length > 0 || read(busy) === 'handoff'}
+        onPress={() =>
+          run('handoff', async () => {
+            set(
+              handoffs,
+              await plugin.request(
+                'handoff.send',
+                { peerIds, kind: read(sendKind), title: read(sendTitle), body: read(sendBody), files: read(sendFiles) },
+                { timeoutMs: 120000 }
+              )
+            )
+            set(sendTitle, '')
+            set(sendBody, '')
+            set(sendFiles, '')
+            if (!fixed) set(sendTo, {})
+          })
+        }
+      >
+        {read(busy) === 'handoff' ? 'Sending…' : peerIds.length > 1 ? `Send to ${peerIds.length} colleagues` : 'Send handoff'}
+      </Button>
+    </Stack>
+  )
+}
+
+const HISTORY_TEXT: Record<HistoryEventKind, string> = {
+  sent: '↗ You sent',
+  received: '↘ You received',
+  delivered: '✓ You delivered to your agent',
+  they_delivered: '✓ They delivered to their agent',
+  declined: '✕ You declined',
+  they_declined: '✕ They declined',
+  closed: 'Closed by you',
+  they_closed: 'Closed by them',
+  replied: '↗ You replied',
+  reply_received: '↘ They replied',
+  file_sent: '📎 You sent a file',
+  file_received: '📎 You received a file'
+}
+
+/** Who handed off what, newest first. Double-click a row to open its thread. */
+export function HistoryTab({ colleagues }: { colleagues: { peerId: string; name: string }[] }) {
+  const rows = read(historyRows)
+  const names = new Map<string, string>()
+  for (const r of rows ?? []) names.set(r.peerId, r.peerName)
+  for (const c of colleagues) names.set(c.peerId, c.name)
+  const options = [{ value: 'all', label: 'Everyone' }, ...[...names].map(([value, label]) => ({ value, label }))]
+  return (
+    <Stack gap="sm">
+      <Row justify="between" align="end" gap="xs">
+        <Select
+          label="Colleague"
+          options={options}
+          value={read(historyPeer)}
+          onChange={(v) => {
+            set(historyPeer, v)
+            void loadHistory()
+          }}
+        />
+        <IconButton icon="refresh" label="Refresh" size="sm" variant="ghost" onPress={() => run('history', loadHistory)} />
+      </Row>
+      <ErrorLine />
+      <Table
+        label="Handoff history"
+        maxHeight="lg"
+        loading={!rows}
+        emptyText="Nothing yet. Handoffs, replies and files show up here."
+        columns={[
+          { key: 'when', label: 'When' },
+          { key: 'who', label: 'Colleague' },
+          { key: 'what', label: 'What' },
+          { key: 'title', label: 'Item' }
+        ]}
+        rows={(rows ?? []).map((r) => ({
+          key: r.id,
+          cells: {
+            when: { type: 'relative', at: r.at, format: 'short' },
+            who: r.peerName,
+            what: HISTORY_TEXT[r.event],
+            title: `${r.title}${r.detail ? ` · ${r.detail}` : ''}`
+          }
+        }))}
+        onRowAction={({ key }) => {
+          const r = (rows ?? []).find((x) => x.id === key)
+          if (r?.threadId && read(handoffs)?.threads.some((t) => t.id === r.threadId)) set(openThread, r.threadId)
+        }}
+      />
+      <Text muted size="xs">
+        Double-click a row to open its thread. Your agent can read this too (knock_history).
+      </Text>
     </Stack>
   )
 }

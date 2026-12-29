@@ -29,6 +29,15 @@ declare global {
     online: boolean
     /** Six digits both sides derive from the link key: equal codes mean nobody is in the middle. */
     code: string | null
+    /** Both sides run 0.4+: bodies are encrypted, not just signed. */
+    encrypted: boolean
+  }
+
+  /** A file sent or received. `path`: where it is on this laptop (null if unknown). */
+  interface FileRef {
+    name: string
+    size: number
+    path: string | null
   }
 
   interface ChatMessage {
@@ -36,6 +45,9 @@ declare global {
     from: 'me' | 'them'
     text: string
     at: number
+    /** A code snippet: `text` is the code. */
+    code?: { language: string }
+    file?: FileRef
   }
 
   type HandoffKind = 'task' | 'context' | 'question' | 'update'
@@ -49,6 +61,7 @@ declare global {
     at: number
     delivered?: boolean
     dismissed?: boolean
+    files?: FileRef[]
   }
 
   /** A handoff conversation between this person's agents and one colleague's agents. */
@@ -69,7 +82,36 @@ declare global {
     origin: { sessionId: string | null; handle: string | null; title: string } | null
     wasDelivered?: boolean
     error?: string
+    /** Sent to several colleagues at once: the others in the group. */
+    group?: { id: string; others: string[] }
     messages: HandoffMessage[]
+  }
+
+  type HistoryEventKind =
+    | 'sent'
+    | 'received'
+    | 'delivered'
+    | 'they_delivered'
+    | 'declined'
+    | 'they_declined'
+    | 'closed'
+    | 'they_closed'
+    | 'replied'
+    | 'reply_received'
+    | 'file_sent'
+    | 'file_received'
+
+  /** One line in the history: who handed what to whom, and what happened to it. */
+  interface HistoryEvent {
+    id: string
+    at: number
+    peerId: string
+    peerName: string
+    event: HistoryEventKind
+    title: string
+    threadId?: string
+    kind?: HandoffKind
+    detail?: string
   }
 
   interface SharedNote {
@@ -115,7 +157,12 @@ declare module 'orca' {
     'link.disconnect': { input: { peerId: string }; output: LanState }
     'notice.dismiss': { output: LanState }
     'chat.get': { input: { peerId: string }; output: ChatMessage[] }
-    'chat.send': { input: { peerId: string; text: string }; output: ChatMessage[] }
+    /** With `language`, the text is sent as a code snippet. */
+    'chat.send': { input: { peerId: string; text: string; language?: string }; output: ChatMessage[] }
+    /** One path per line. */
+    'chat.sendFile': { input: { peerId: string; path: string }; output: ChatMessage[] }
+    'file.reveal': { input: { path: string }; output: { ok: true } }
+    'history.get': { input: { peerId?: string | null }; output: HistoryEvent[] }
     'chat.read': { input: { peerId: string }; output: LanState }
     /** Which chat the panel has open (null when none), so the worker skips its notifications. */
     'chat.view': { input: { peerId: string | null }; output: { ok: true } }
@@ -129,7 +176,8 @@ declare module 'orca' {
     'handoff.dismiss': { input: { threadId: string }; output: HandoffState }
     'handoff.close': { input: { threadId: string }; output: HandoffState }
     'handoff.reply': { input: { threadId: string; body: string }; output: HandoffState }
-    'handoff.send': { input: { peerId: string; kind: HandoffKind; title: string; body: string }; output: HandoffState }
+    /** One colleague or several; `files` is one path per line. */
+    'handoff.send': { input: { peerIds: string[]; kind: HandoffKind; title: string; body: string; files?: string }; output: HandoffState }
     'handoff.prefs': { input: { peerId: string; allow: boolean }; output: HandoffState }
     'notes.get': { input: { peerId: string }; output: SharedNote[] }
     'notes.add': { input: { peerId: string; text: string }; output: SharedNote[] }
@@ -141,5 +189,6 @@ declare module 'orca' {
     'chat.message': { peerId: string; message: ChatMessage }
     'handoffs.changed': HandoffState
     'notes.changed': { peerId: string }
+    'history.changed': { at: number }
   }
 }

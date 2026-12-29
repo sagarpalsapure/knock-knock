@@ -6,7 +6,7 @@ import { createSocket } from 'node:dgram'
 import { createServer, type IncomingHttpHeaders } from 'node:http'
 import * as main from './worker'
 import { DISCOVERY_PORT } from './lan'
-import { newKeyPair, signRequest } from './secure'
+import { newKeyPair, newNonce, requestAad, seal, signRequest } from './secure'
 
 process.env.KNOCK_MCP_PORT = '0'
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
@@ -125,14 +125,23 @@ test('a stranger reusing a colleague id cannot move, replace or talk as the link
 
     // 6. A correctly signed request works once; the same request again is a replay
     const key = (hostB.data().storage.links as Record<string, { key: string }>)[ida].key
-    const body = JSON.stringify({ message: { id: 'r1', text: 'signed once' } })
-    const h = signRequest({ key, method: 'POST', path: '/message', from: ida, to: idb, dest: `127.0.0.1:${portB}`, port: portA, name: 'Alice', body }) as unknown as Record<string, string>
-    assert.equal((await raw(portB, '/message', body, h)).status, 200)
+    const sign = (body: string, nonce = newNonce()) =>
+      signRequest({ key, method: 'POST', path: '/message', from: ida, to: idb, dest: `127.0.0.1:${portB}`, port: portA, name: 'Alice', body }, Date.now(), nonce) as unknown as Record<string, string>
+    // Both sides are on 0.4: a correctly signed but unencrypted message is a downgrade, refused.
+    const plainBody = JSON.stringify({ message: { id: 'p1', text: 'plaintext' } })
+    const plainRes = await raw(portB, '/message', plainBody, sign(plainBody))
+    assert.equal(plainRes.status, 409)
+    const nonce = newNonce()
+    const body = JSON.stringify({ sealed: seal(key, JSON.stringify({ message: { id: 'r1', text: 'signed once' } }), requestAad('/message', nonce)) })
+    const h = sign(body, nonce)
+    const first = await raw(portB, '/message', body, h)
+    assert.equal(first.status, 200)
+    assert.equal(typeof first.json.sealed, 'string', 'the answer is encrypted too')
     const replay = await raw(portB, '/message', body, h)
     assert.equal(replay.status, 401)
     const chat = (await b.request('chat.get', { peerId: ida })) as ChatMessage[]
     assert.equal(chat.filter((x) => x.text === 'signed once').length, 1)
-    assert.ok(!chat.some((x) => /inject|forged/.test(x.text)))
+    assert.ok(!chat.some((x) => /inject|forged|plaintext/.test(x.text)))
 
     // The response to a signed request is signed too: a forged 'not_connected' can't drop the link
     assert.equal((await state(a)).links.find((l) => l.peerId === idb)?.state, 'connected')

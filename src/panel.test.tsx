@@ -15,7 +15,7 @@ function scripted() {
       'peers.refresh': () => s,
       'peer.connect': ({ peerId }: { peerId: string }) => {
         calls.push(`connect:${peerId}`)
-        s = { ...s, links: [{ peerId, name: friend.name, state: 'outgoing', since: 1, unread: 0, online: true, code: '123 456' }] }
+        s = { ...s, links: [{ peerId, name: friend.name, state: 'outgoing', since: 1, unread: 0, online: true, code: '123 456', encrypted: true }] }
         return s
       },
       'link.accept': ({ peerId }: { peerId: string }) => {
@@ -50,7 +50,7 @@ test('lists nearby Orca and sends a connect request', async () => {
 
 test('shows an incoming request and accepts it, then chats', async () => {
   const w = scripted()
-  w.setState({ me, peers: [friend], links: [{ peerId: 'f1', name: friend.name, state: 'incoming', since: 1, unread: 0, online: true, code: '123 456' }] })
+  w.setState({ me, peers: [friend], links: [{ peerId: 'f1', name: friend.name, state: 'incoming', since: 1, unread: 0, online: true, code: '123 456', encrypted: true }] })
   const view = await mount(panel, { host: w.host })
   assert.ok(view.summary().some((line) => line.includes('Someone is knocking')), view.summary().join('\n'))
   await view.press(view.findAll({ text: 'Accept' })[0])
@@ -95,7 +95,7 @@ test('handoffs tab: a pending handoff is delivered to the chosen session', async
   const delivered: unknown[] = []
   const host = mockHost({
     requests: {
-      'state.get': () => ({ me, peers: [friend], links: [{ peerId: 'f1', name: friend.name, state: 'connected', since: 1, unread: 0, online: true, code: '123 456' }] }),
+      'state.get': () => ({ me, peers: [friend], links: [{ peerId: 'f1', name: friend.name, state: 'connected', since: 1, unread: 0, online: true, code: '123 456', encrypted: true }] }),
       'handoffs.get': () => hs,
       'handoffs.agents': () => ({
         agents: [{ sessionId: 's1', kind: 'chat', agent: 'claude', state: 'done', title: 'Payments API', workspace: 'api · main' }],
@@ -116,4 +116,49 @@ test('handoffs tab: a pending handoff is delivered to the chosen session', async
   assert.deepEqual(delivered, [{ threadId: 'kk-0000aaaa', target: { type: 'session', sessionId: 's1' } }])
   assert.deepEqual(view.errors, [])
   await view.unmount()
+})
+
+test('history tab lists who handed off what; chat shows code, files and the lock', async () => {
+  const events: HistoryEvent[] = [
+    { id: 'h2', at: 2, peerId: 'f1', peerName: 'Asha (air)', event: 'they_delivered', title: 'Adopt refund API v2', threadId: 'kk-1' },
+    { id: 'h1', at: 1, peerId: 'f1', peerName: 'Asha (air)', event: 'sent', title: 'Adopt refund API v2', threadId: 'kk-1', detail: 'group of 2 · 1 file' }
+  ]
+  const chat: ChatMessage[] = [
+    { id: 'c1', from: 'them', text: 'const x = 1', at: 1, code: { language: 'typescript' } },
+    { id: 'c2', from: 'them', text: 'spec.pdf', at: 2, file: { name: 'spec.pdf', size: 2048, path: '/tmp/Knock Knock/Asha/spec.pdf' } }
+  ]
+  const revealed: unknown[] = []
+  const lanState: LanState = {
+    me,
+    peers: [friend],
+    links: [{ peerId: 'f1', name: friend.name, state: 'connected', since: 1, unread: 0, online: true, code: '123 456', encrypted: true }]
+  }
+  const host = mockHost({
+    requests: {
+      'state.get': () => lanState,
+      'handoffs.get': () => ({ threads: [], prefs: {}, settings: { autoReplies: true, autoFollowups: true }, agentTools: { port: 1, error: null } }),
+      'history.get': () => events,
+      'chat.view': () => ({ ok: true as const }),
+      'chat.get': () => chat,
+      'chat.read': () => lanState,
+      'notes.get': () => [],
+      'file.reveal': (input: unknown) => {
+        revealed.push(input)
+        return { ok: true as const }
+      }
+    }
+  })
+  const view = await mount(panel, { host, persisted: { plugin: { tab: 'history' } } })
+  const text = view.summary().join('\n')
+  assert.match(text, /Table "Handoff history": 2 row\(s\)/, text)
+  await view.unmount()
+
+  const chatView = await mount(panel, { host, persisted: { plugin: { tab: 'people' } } })
+  await chatView.press({ text: 'Chat' })
+  assert.ok(chatView.find({ text: '🔒 Encrypted' }), chatView.summary().join('\n'))
+  assert.ok(chatView.findAll({ text: /spec\.pdf/ }).length > 0, chatView.summary().join('\n'))
+  await chatView.press({ text: 'Show in Finder' })
+  assert.deepEqual(revealed, [{ path: '/tmp/Knock Knock/Asha/spec.pdf' }])
+  assert.deepEqual(chatView.errors, [])
+  await chatView.unmount()
 })
