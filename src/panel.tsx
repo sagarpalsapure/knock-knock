@@ -148,6 +148,22 @@ function PairingCode({ code, state }: { code: string; state: LinkState }) {
   )
 }
 
+const AVATAR_TONES = ['accent', 'success', 'warning', 'neutral'] as const
+/** Initials on a colour picked from the name, so each colleague is easy to spot. */
+function Avatar({ name, size = 36 }: { name: string; size?: number }) {
+  const clean = name.replace(/\(.*?\)/g, '').trim() || name
+  const initials = clean.split(/\s+/).map((w) => w[0]).join('').slice(0, 2).toUpperCase()
+  let h = 0
+  for (const c of name) h = (h * 31 + c.charCodeAt(0)) >>> 0
+  return (
+    <Box width={size} height={size} radius="full" background={AVATAR_TONES[h % AVATAR_TONES.length]} align="center" justify="center" shrink={false}>
+      <Text weight="semibold" size={size > 30 ? 'sm' : 'xs'}>
+        {initials}
+      </Text>
+    </Box>
+  )
+}
+
 // ---- home: chat list + nearby -----------------------------------------------------------------
 
 function ChatRow({ l }: { l: LanLink }) {
@@ -156,13 +172,16 @@ function ChatRow({ l }: { l: LanLink }) {
     <Box border={waiting || l.unread ? 'accent' : true} radius="md" padding="sm">
       <Stack gap="xs">
         <Row justify="between" align="center" gap="xs">
-          <Row gap="xs" align="center">
-            <Text weight="semibold" truncate>
-              {l.name}
-            </Text>
-            <Text size="xs" tone={l.online ? 'success' : undefined} muted={!l.online}>
-              {l.online ? '● online' : '○ offline'}
-            </Text>
+          <Row gap="sm" align="center">
+            <Avatar name={l.name} />
+            <Stack gap="none">
+              <Text weight="semibold" truncate>
+                {l.name}
+              </Text>
+              <Text size="xs" tone={l.online ? 'success' : undefined} muted={!l.online}>
+                {l.online ? '● online' : '○ offline'}
+              </Text>
+            </Stack>
           </Row>
           {l.last ? <RelativeTime at={l.last.at} muted /> : null}
         </Row>
@@ -176,7 +195,7 @@ function ChatRow({ l }: { l: LanLink }) {
             {!l.encrypted ? <Badge tone="warning">Not encrypted</Badge> : null}
           </Row>
           <Button size="sm" icon="next" onPress={() => run('open', () => openChatWith(l.peerId))}>
-            Open
+            Open chat
           </Button>
         </Row>
       </Stack>
@@ -190,9 +209,12 @@ function NearbyRow({ peer, link }: { peer: LanPeer; link: LanLink | undefined })
     <Box border radius="md" padding="sm">
       <Stack gap="xs">
         <Row justify="between" align="center">
-          <Text weight="semibold" truncate>
-            {peer.name}
-          </Text>
+          <Row gap="sm" align="center">
+            <Avatar name={peer.name} size={28} />
+            <Text weight="semibold" truncate>
+              {peer.name}
+            </Text>
+          </Row>
           {link?.state === 'outgoing' ? (
             <Badge tone="warning">Knocked</Badge>
           ) : peer.outdated ? (
@@ -220,11 +242,10 @@ function NearbyRow({ peer, link }: { peer: LanPeer; link: LanLink | undefined })
             <Button
               size="sm"
               tone="accent"
-              icon="link"
               disabled={!peer.online || working || peer.outdated}
               onPress={() => run(`connect:${peer.id}`, async () => set(lan, await plugin.request('peer.connect', { peerId: peer.id })))}
             >
-              {working ? 'Knocking…' : 'Knock'}
+              {working ? '✊ Knocking…' : '✊ Knock'}
             </Button>
           )}
         </Row>
@@ -282,8 +303,8 @@ function Home({ s, colleagues }: { s: LanState; colleagues: Colleague[] }) {
           <Stack gap="xs">
             {l.code ? <PairingCode code={l.code} state={l.state} /> : null}
             <Row gap="xs">
-              <Button size="sm" tone="success" icon="check" onPress={() => acceptKnock(l.peerId)}>
-                Let them in
+              <Button size="sm" tone="success" onPress={() => acceptKnock(l.peerId)}>
+                🚪 Let them in
               </Button>
               <Button size="sm" variant="ghost" onPress={() => dropLink(l.peerId)}>
                 Decline
@@ -381,7 +402,7 @@ function Composer({ peerId, name, link }: { peerId: string; name: string; link: 
     <Stack gap="xs">
       <Row gap="xs" align="center">
         <Button size="xs" variant={m === 'message' ? 'solid' : 'ghost'} onPress={() => set(mode, 'message')}>
-          Message
+          💬 Message
         </Button>
         <Button size="xs" variant={m === 'code' ? 'solid' : 'ghost'} icon="code" onPress={() => set(mode, 'code')}>
           Code
@@ -471,6 +492,7 @@ function Conversation({ s, peerId }: { s: LanState; peerId: string }) {
       <Row justify="between" align="center">
         <Row gap="xs" align="center">
           <IconButton icon="collapse" label="Back to chats" size="sm" variant="ghost" onPress={() => run('back', closeChat)} />
+          <Avatar name={name} size={30} />
           <Heading level={3}>{name}</Heading>
         </Row>
         <Row gap="xs">
@@ -550,10 +572,10 @@ export default function Panel() {
         if (v === 'history') void loadHistory().catch(() => {})
       }}
     >
-      <Tab value="chats" label={attention ? `Chats (${attention})` : 'Chats'} icon="link">
+      <Tab value="chats" label={attention ? `💬 Chats (${attention})` : '💬 Chats'}>
         <Home s={s} colleagues={colleagues} />
       </Tab>
-      <Tab value="history" label="History" icon="calendar">
+      <Tab value="history" label="🕘 History">
         <HistoryTab colleagues={colleagues} />
       </Tab>
     </Tabs>
