@@ -1,0 +1,360 @@
+// Knock Knock panel: who is nearby, connection requests, and a chat per connected Orca.
+// All networking happens in src/worker.ts; this file only renders and calls it.
+import {
+  atom,
+  Badge,
+  Box,
+  Button,
+  Callout,
+  Collapsible,
+  EmptyState,
+  Heading,
+  IconButton,
+  Input,
+  plugin,
+  read,
+  RelativeTime,
+  Row,
+  Separator,
+  set,
+  Spinner,
+  Stack,
+  Text,
+  Textarea,
+  update,
+  type PanelContext
+} from 'orca'
+
+const lan = atom<LanState | null>(null)
+/** Open chat's peer id, or null for the home list. Keyed so a hot reload keeps it. */
+const openChat = atom<string | null>('openChat', null)
+const messages = atom<ChatMessage[]>([])
+const draft = atom('draft', '')
+const address = atom('address', '')
+const error = atom<string | null>(null)
+const busy = atom<string | null>(null)
+
+function message(e: unknown): string {
+  return e instanceof Error ? e.message : String(e)
+}
+
+async function run(key: string, fn: () => Promise<unknown>): Promise<void> {
+  set(busy, key)
+  set(error, null)
+  try {
+    await fn()
+  } catch (e) {
+    set(error, message(e))
+  } finally {
+    set(busy, null)
+  }
+}
+
+async function openChatWith(peerId: string): Promise<void> {
+  set(openChat, peerId)
+  set(messages, [])
+  await plugin.request('chat.view', { peerId })
+  set(messages, await plugin.request('chat.get', { peerId }))
+  set(lan, await plugin.request('chat.read', { peerId }))
+}
+
+async function closeChat(): Promise<void> {
+  set(openChat, null)
+  set(error, null)
+  await plugin.request('chat.view', { peerId: null })
+}
+
+async function send(): Promise<void> {
+  const peerId = read(openChat)
+  const text = read(draft).trim()
+  if (!peerId || !text) return
+  await run('send', async () => {
+    set(messages, await plugin.request('chat.send', { peerId, text }))
+    set(draft, '')
+  })
+}
+
+export function setup(ctx: PanelContext): void {
+  ctx.subscriptions.push(
+    plugin.on('state.changed', (s) => set(lan, s)),
+    plugin.on('chat.message', ({ peerId, message: m }) => {
+      if (read(openChat) !== peerId) return
+      update(messages, (list) => (list.some((x) => x.id === m.id) ? list : [...list, m]))
+      if (m.from === 'them') void plugin.request('chat.read', { peerId })
+    })
+  )
+  void plugin
+    .request('state.get')
+    .then((s) => set(lan, s))
+    .catch((e) => set(error, message(e)))
+  const peerId = read(openChat)
+  if (peerId) void openChatWith(peerId).catch((e) => set(error, message(e)))
+  ctx.signal.addEventListener('abort', () => {
+    void plugin.request('chat.view', { peerId: null }).catch(() => {})
+  })
+}
+
+function ErrorLine() {
+  const e = read(error)
+  if (!e) return null
+  return (
+    <Callout tone="danger" icon="error">
+      <Row justify="between" align="center">
+        <Text size="sm">{e}</Text>
+        <IconButton icon="close" label="Dismiss" size="xs" variant="ghost" onPress={() => set(error, null)} />
+      </Row>
+    </Callout>
+  )
+}
+
+function stateBadge(link: LanLink | undefined, online: boolean) {
+  if (link?.state === 'connected') return <Badge tone="success">Connected</Badge>
+  if (link?.state === 'outgoing') return <Badge tone="warning">Knocked</Badge>
+  if (link?.state === 'incoming') return <Badge tone="accent">Knocking</Badge>
+  return online ? <Badge tone="neutral">Online</Badge> : <Badge tone="neutral">Offline</Badge>
+}
+
+function PeerRow({ peer, link }: { peer: LanPeer; link: LanLink | undefined }) {
+  const b = read(busy)
+  const working = b === `connect:${peer.id}`
+  return (
+    <Box border radius="md" padding="sm">
+      <Stack gap="xs">
+        <Row justify="between" align="center">
+          <Text weight="semibold" truncate>
+            {peer.name}
+          </Text>
+          {stateBadge(link, peer.online)}
+        </Row>
+        <Text muted size="xs" truncate>
+          {peer.host ? `${peer.host} · ` : ''}
+          {peer.ip}:{peer.port}
+        </Text>
+        <Row gap="xs">
+          {link?.state === 'connected' ? (
+            <Button size="sm" icon="next" onPress={() => run('open', () => openChatWith(peer.id))}>
+              {link.unread ? `Chat (${link.unread} new)` : 'Chat'}
+            </Button>
+          ) : link?.state === 'incoming' ? (
+            <>
+              <Button size="sm" tone="success" icon="check" onPress={() => run(`accept:${peer.id}`, async () => set(lan, await plugin.request('link.accept', { peerId: peer.id })))}>
+                Accept
+              </Button>
+              <Button size="sm" variant="outline" onPress={() => run(`decline:${peer.id}`, async () => set(lan, await plugin.request('link.decline', { peerId: peer.id })))}>
+                Decline
+              </Button>
+            </>
+          ) : link?.state === 'outgoing' ? (
+            <Button size="sm" variant="outline" onPress={() => run(`cancel:${peer.id}`, async () => set(lan, await plugin.request('link.disconnect', { peerId: peer.id })))}>
+              Cancel knock
+            </Button>
+          ) : (
+            <Button
+              size="sm"
+              tone="accent"
+              icon="link"
+              disabled={!peer.online || working}
+              onPress={() => run(`connect:${peer.id}`, async () => set(lan, await plugin.request('peer.connect', { peerId: peer.id })))}
+            >
+              {working ? 'Knocking…' : 'Knock'}
+            </Button>
+          )}
+        </Row>
+      </Stack>
+    </Box>
+  )
+}
+
+function Home({ s }: { s: LanState }) {
+  const linkById = new Map(s.links.map((l) => [l.peerId, l]))
+  const online = s.peers.filter((p) => p.online)
+  const incoming = s.links.filter((l) => l.state === 'incoming')
+  // Linked peers that dropped off the network still show, so you can see or end the link.
+  const offlineLinked = s.links.filter((l) => !s.peers.some((p) => p.id === l.peerId))
+  return (
+    <Stack gap="md">
+      <Row justify="between" align="center">
+        <Heading level={2}>Nearby Orca</Heading>
+        <Row gap="xs" align="center">
+          <Badge tone={online.length ? 'success' : 'neutral'}>{online.length} online</Badge>
+          <IconButton
+            icon="refresh"
+            label="Search again"
+            size="sm"
+            variant="ghost"
+            disabled={read(busy) === 'refresh'}
+            onPress={() => run('refresh', async () => set(lan, await plugin.request('peers.refresh')))}
+          />
+        </Row>
+      </Row>
+      <Text muted size="xs">
+        You appear as <Text weight="medium">{s.me.name}</Text>
+        {s.me.ips.length ? ` · ${s.me.ips.join(', ')}:${s.me.port ?? '-'}` : ' · no network'}
+      </Text>
+      {s.me.error ? (
+        <Callout tone="warning" icon="warning" title="Network problem">
+          <Text size="sm">{s.me.error}</Text>
+        </Callout>
+      ) : null}
+      <ErrorLine />
+
+      {incoming.length ? (
+        <Callout tone="accent" icon="bell" title={incoming.length === 1 ? 'Someone is knocking' : `${incoming.length} people are knocking`}>
+          <Stack gap="xs">
+            {incoming.map((l) => (
+              <Row key={l.peerId} justify="between" align="center">
+                <Text size="sm" truncate>
+                  {l.name}
+                </Text>
+                <Row gap="xs">
+                  <Button size="xs" tone="success" onPress={() => run(`accept:${l.peerId}`, async () => set(lan, await plugin.request('link.accept', { peerId: l.peerId })))}>
+                    Accept
+                  </Button>
+                  <Button size="xs" variant="ghost" onPress={() => run(`decline:${l.peerId}`, async () => set(lan, await plugin.request('link.decline', { peerId: l.peerId })))}>
+                    Decline
+                  </Button>
+                </Row>
+              </Row>
+            ))}
+          </Stack>
+        </Callout>
+      ) : null}
+
+      {s.peers.length ? (
+        <Stack gap="sm">
+          {s.peers.map((p) => (
+            <PeerRow key={p.id} peer={p} link={linkById.get(p.id)} />
+          ))}
+        </Stack>
+      ) : (
+        <EmptyState icon="search" title="Looking for other Orca…" description="Laptops on the same Wi-Fi with Knock Knock installed show up here within a few seconds.">
+          <Spinner label="Searching" labelHidden />
+        </EmptyState>
+      )}
+
+      {offlineLinked.length ? (
+        <Stack gap="xs">
+          <Text muted size="xs" weight="medium">
+            Offline connections
+          </Text>
+          {offlineLinked.map((l) => (
+            <Row key={l.peerId} justify="between" align="center">
+              <Text size="sm" muted truncate>
+                {l.name}
+              </Text>
+              <Row gap="xs">
+                <Button size="xs" variant="ghost" onPress={() => run('open', () => openChatWith(l.peerId))}>
+                  History
+                </Button>
+                <Button size="xs" variant="ghost" tone="danger" onPress={() => run(`drop:${l.peerId}`, async () => set(lan, await plugin.request('link.disconnect', { peerId: l.peerId })))}>
+                  Remove
+                </Button>
+              </Row>
+            </Row>
+          ))}
+        </Stack>
+      ) : null}
+
+      <Separator />
+      <Collapsible title="Not showing up?" description="Connect by IP address instead">
+        <Stack gap="sm">
+          <Row gap="xs" align="end">
+            <Box grow>
+              <Input
+                label="Their address"
+                placeholder="192.168.1.20 or 192.168.1.20:47820"
+                value={read(address)}
+                onChange={(v) => set(address, v)}
+                onSubmit={() => run('address', async () => set(lan, await plugin.request('peer.connectAddress', { address: read(address) })))}
+              />
+            </Box>
+            <Button
+              size="sm"
+              disabled={!read(address).trim() || read(busy) === 'address'}
+              onPress={() => run('address', async () => set(lan, await plugin.request('peer.connectAddress', { address: read(address) })))}
+            >
+              Connect
+            </Button>
+          </Row>
+          <Text muted size="xs">
+            Both laptops need Knock Knock enabled. Guest and office Wi-Fi often block devices from seeing each other
+            (client isolation); a phone hotspot or Tailscale works around it. macOS may ask once to allow incoming
+            connections for Orca: choose Allow.
+          </Text>
+        </Stack>
+      </Collapsible>
+    </Stack>
+  )
+}
+
+function Chat({ s, peerId }: { s: LanState; peerId: string }) {
+  const link = s.links.find((l) => l.peerId === peerId)
+  const peer = s.peers.find((p) => p.id === peerId)
+  const name = peer?.name ?? link?.name ?? 'Orca'
+  const list = read(messages)
+  const connected = link?.state === 'connected'
+  return (
+    <Stack gap="sm">
+      <Row justify="between" align="center">
+        <Row gap="xs" align="center">
+          <IconButton icon="collapse" label="Back" size="sm" variant="ghost" onPress={() => run('back', closeChat)} />
+          <Heading level={3}>{name}</Heading>
+        </Row>
+        {stateBadge(link, !!peer?.online)}
+      </Row>
+      <ErrorLine />
+      <Box border radius="md" padding="sm" maxHeight={360} scroll="y" background="muted">
+        {list.length ? (
+          <Stack gap="sm">
+            {list.map((m) => (
+              <Box key={m.id} direction="column" align={m.from === 'me' ? 'end' : 'start'}>
+                <Box padding="sm" radius="md" background={m.from === 'me' ? 'accent' : 'card'} maxWidth="85%">
+                  <Text size="sm">{m.text}</Text>
+                </Box>
+                <Text muted size="xs">
+                  {m.from === 'me' ? 'You' : name} · <RelativeTime at={m.at} muted />
+                </Text>
+              </Box>
+            ))}
+          </Stack>
+        ) : (
+          <Text muted size="sm">
+            No messages yet. Say hi.
+          </Text>
+        )}
+      </Box>
+      {connected ? (
+        <Stack gap="xs">
+          <Textarea
+            label="Message"
+            labelHidden
+            rows={3}
+            placeholder={`Message ${name} (Enter to send)`}
+            value={read(draft)}
+            onChange={(v) => set(draft, v)}
+            onSubmit={() => void send()}
+          />
+          <Row justify="between" align="center">
+            <Button size="xs" variant="ghost" tone="danger" onPress={() => run('drop', async () => { set(lan, await plugin.request('link.disconnect', { peerId })); await closeChat() })}>
+              Disconnect
+            </Button>
+            <Button size="sm" icon="next" disabled={!read(draft).trim() || read(busy) === 'send'} onPress={() => void send()}>
+              Send
+            </Button>
+          </Row>
+        </Stack>
+      ) : (
+        <Text muted size="sm">
+          Not connected. Go back and press Knock to talk again.
+        </Text>
+      )}
+    </Stack>
+  )
+}
+
+export default function Panel() {
+  const s = read(lan)
+  if (!s) return <Spinner label="Starting Knock Knock" />
+  const peerId = read(openChat)
+  return peerId ? <Chat s={s} peerId={peerId} /> : <Home s={s} />
+}

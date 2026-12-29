@@ -1,0 +1,64 @@
+{
+  "manifestVersion": 2,
+  "id": "knock-knock",
+  "name": "Knock Knock",
+  "version": "0.1.0",
+  "description": "Knock on a nearby laptop and start chatting. See who else runs Orca on your Wi-Fi, knock, and chat once they let you in. Nothing leaves your local network.",
+  "license": "MIT",
+  "author": {
+    "name": "Sagar Palsapure",
+    "url": "https://github.com/sagarpalsapure"
+  },
+  "repository": "https://github.com/sagarpalsapure/knock-knock",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "knock-knock",
+        "title": "Knock Knock",
+        "icon": "bell",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "commands": [
+      {
+        "id": "knock-knock.status",
+        "title": "Knock Knock: Who is nearby?"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "knock-knock-status",
+        "text": "Knock · starting",
+        "icon": "bell",
+        "tooltip": "Knock Knock: Orca users on this Wi-Fi",
+        "command": "knock-knock.status"
+      }
+    ],
+    "settings": [
+      {
+        "key": "displayName",
+        "title": "Your name on the network",
+        "type": "string",
+        "default": ""
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "notifications:show"
+    }
+  ]
+}
