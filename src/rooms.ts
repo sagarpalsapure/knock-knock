@@ -12,6 +12,18 @@ const MAX_ROOMS = 30
 const MAX_ROOM_MESSAGES = 400
 const MAX_TEXT = 8000
 
+/** "@sagar", "@sagar.p", "@here" or "@everyone": does this text call out the person named `myName`?
+ *  Matches the first word of the name, or the whole name without spaces, case-insensitively. */
+export function mentions(text: string, myName: string): boolean {
+  const tags = [...text.toLowerCase().matchAll(/(?:^|[^\w@])@([\w.-]+)/g)].map((m) => m[1].replace(/[.-]+$/, ''))
+  if (!tags.length) return false
+  if (tags.some((t) => t === 'here' || t === 'everyone' || t === 'channel')) return true
+  const n = myName.toLowerCase().replace(/\(.*?\)/g, '').trim()
+  const first = n.split(/\s+/)[0] ?? ''
+  const whole = n.replace(/\s+/g, '')
+  return tags.some((t) => (first.length >= 2 && t === first) || (whole.length >= 2 && t === whole))
+}
+
 export function setupRooms(ctx: PeerCtx) {
   const { orca } = ctx
   let rooms: Record<string, Room> = {}
@@ -35,10 +47,12 @@ export function setupRooms(ctx: PeerCtx) {
 
   async function append(r: Room, m: RoomMessage, fromName?: string) {
     if (r.messages.some((x) => x.id === m.id)) return false
+    if (!m.mine && mentions(m.text, ctx.me().name)) m.mention = true
     r.messages = [...r.messages, m].slice(-MAX_ROOM_MESSAGES)
     if (!m.mine && viewing !== r.id) {
       r.unread += 1
-      ctx.notify(`#${channel(r.name)}`, `${fromName ?? m.author}: ${m.text}`)
+      if (m.mention) ctx.notify(`${fromName ?? m.author} in #${channel(r.name)}`, `Mentioned you: ${m.text}`, 'important')
+      else ctx.notify(`#${channel(r.name)}`, `${fromName ?? m.author}: ${m.text}`)
     }
     await save()
     post(r.id)

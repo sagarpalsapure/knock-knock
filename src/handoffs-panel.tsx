@@ -25,7 +25,8 @@ import {
   Text,
   Textarea
 } from 'orca'
-import { Avatar, busy, EmptyLine, ErrorLine, Item, MessageRow, run, Section, ViewHeader } from './shared'
+import { isOverdue } from './protocol'
+import { Avatar, busy, EmptyLine, ErrorLine, Item, MessageRow, run, Section, Segmented, ViewHeader } from './shared'
 
 export const handoffs = atom<HandoffState | null>(null)
 export const openThread = atom<string | null>('openThread', null)
@@ -87,6 +88,18 @@ export async function loadWorktrees(): Promise<void> {
   } catch {
     set(worktrees, [])
   }
+}
+
+/** Fill the handoff form (used by "Request review" and "Share my diff"); picks the worktree whose name matches `repo`. */
+export async function prefillHandoff(f: { kind: HandoffKind; title: string; body: string; repo?: string }): Promise<void> {
+  set(templatePick, 'none')
+  set(sendKind, f.kind)
+  set(sendTitle, f.title)
+  set(sendBody, f.body)
+  if (read(worktrees) === null) await loadWorktrees()
+  const wts = read(worktrees) ?? []
+  const w = (f.repo ? wts.find((x) => x.name === f.repo) : null) ?? (wts.length === 1 ? wts[0] : null)
+  set(diffFrom, w ? w.path : 'none')
 }
 
 export async function loadTemplates(): Promise<void> {
@@ -728,6 +741,9 @@ export function PeerSettings({ peerId, name, onDisconnect }: { peerId: string; n
       <Collapsible title="Share a session's context">
         <ShareContext peerId={peerId} name={name} />
       </Collapsible>
+      <Collapsible title="When my agent finishes">
+        <WatchSession peerId={peerId} name={name} />
+      </Collapsible>
       <Collapsible title="Permissions">
         <Stack gap="xs">
           <Switch
@@ -783,6 +799,51 @@ function ShareContext({ peerId, name }: { peerId: string; name: string }) {
   )
 }
 
+const watchSession = atom('watchSession', '')
+const watchNote = atom('watchNote', '')
+
+/** Hand a session's summary to this colleague as soon as it stops working. */
+function WatchSession({ peerId, name }: { peerId: string; name: string }) {
+  const options = sessionOptions()
+  const chosen = read(watchSession) || options[0]?.value || ''
+  if (!read(agents)) {
+    return (
+      <Button size="xs" variant="outline" icon="agent" onPress={() => void loadAgents()}>
+        Load my sessions
+      </Button>
+    )
+  }
+  return (
+    <Stack gap="xs">
+      <Select label="Which session" options={options} value={chosen || undefined} placeholder="Pick a chat session" onChange={(v) => set(watchSession, v)} />
+      <Input label="Note for them (optional)" value={read(watchNote)} onChange={(v) => set(watchNote, v)} placeholder="e.g. this is the refund fix, please test it" />
+      <Row>
+        <Button
+          size="sm"
+          icon="agent"
+          disabled={!chosen || read(busy) === 'watch'}
+          onPress={() =>
+            run('watch', async () => {
+              await plugin.request('watch.add', {
+                peerId,
+                sessionId: chosen,
+                title: options.find((o) => o.value === chosen)?.label,
+                note: read(watchNote)
+              })
+              set(watchNote, '')
+            })
+          }
+        >
+          {`Brief ${name} when it's done`}
+        </Button>
+      </Row>
+      <Text muted size="xs">
+        When the session stops working, it's asked to summarise what it did and send that to {name} as a context handoff. It shows under Coming up until then.
+      </Text>
+    </Stack>
+  )
+}
+
 /** Off unless turned on: their agent's questions go straight to one of your sessions, read-only. */
 function AutoAnswer({ peerId, name }: { peerId: string; name: string }) {
   const cur = read(handoffs)?.prefs[peerId]?.autoAnswer ?? null
@@ -824,10 +885,79 @@ const BOARD_COLS: { key: HandoffProgress; title: string }[] = [
 ]
 
 /** Task handoffs, both ways, by progress. */
+type BoardFilter = 'all' | 'mine' | 'theirs' | 'overdue'
+const boardFilter = atom<BoardFilter>('all')
+
+function dueOptions(): { value: string; label: string; at: number | null }[] {
+  const d = new Date()
+  const today = new Date(d.getFullYear(), d.getMonth(), d.getDate(), 18).getTime()
+  const friday = new Date(d.getFullYear(), d.getMonth(), d.getDate() + ((5 - d.getDay() + 7) % 7), 18).getTime()
+  return [
+    { value: 'none', label: 'No due date', at: null },
+    ...(today > Date.now() ? [{ value: 'today', label: 'Today 18:00', at: today }] : []),
+    { value: 'tomorrow', label: 'Tomorrow 18:00', at: today + 86400000 },
+    ...(friday > Date.now() + 86400000 ? [{ value: 'week', label: 'Friday 18:00', at: friday }] : [])
+  ]
+}
+
+function DueLine({ t }: { t: HandoffThread }) {
+  const opts = dueOptions()
+  const label = t.due ? `${isOverdue(t) ? 'Overdue · was due' : 'Due'} ${new Date(t.due).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' })}` : null
+  return (
+    <Row gap="xs" align="center" wrap>
+      {label ? (
+        <Badge tone={isOverdue(t) ? 'warning' : 'neutral'}>{label}</Badge>
+      ) : null}
+      {t.status !== 'closed' ? (
+        <Select
+          label="Due"
+          placeholder={t.due ? 'Change due date' : 'Set due date'}
+          options={opts.map((o) => ({ value: o.value, label: o.label }))}
+          onChange={(v) => {
+            const o = opts.find((x) => x.value === v)
+            if (o) run(`due:${t.id}`, async () => set(handoffs, await plugin.request('handoff.due', { threadId: t.id, due: o.at })))
+          }}
+        />
+      ) : null}
+    </Row>
+  )
+}
+
 export function Board({ onOpen }: { onOpen: (peerId: string) => void }) {
   const s = read(handoffs)
-  const tasks = (s?.threads ?? []).filter((t) => t.kind === 'task' && t.status !== 'declined' && t.status !== 'failed')
+  const all = (s?.threads ?? []).filter((t) => t.kind === 'task' && t.status !== 'declined' && t.status !== 'failed')
+  const filter = read(boardFilter)
+  const pick: Record<BoardFilter, (t: HandoffThread) => boolean> = {
+    all: () => true,
+    mine: (t) => t.direction === 'in',
+    theirs: (t) => t.direction === 'out',
+    overdue: (t) => isOverdue(t)
+  }
+  const tasks = all.filter(pick[filter])
   const col = (t: HandoffThread): HandoffProgress => (t.status === 'closed' ? 'done' : (t.progress ?? 'todo'))
+  const filters = all.length ? (
+    <Segmented
+      label="Show"
+      value={filter}
+      onChange={(v) => set(boardFilter, v)}
+      options={[
+        { value: 'all', label: 'All' },
+        { value: 'mine', label: 'For me', count: all.filter((t) => pick.mine(t) && t.status !== 'closed').length },
+        { value: 'theirs', label: 'For others' },
+        { value: 'overdue', label: 'Overdue', count: all.filter(pick.overdue).length }
+      ]}
+    />
+  ) : null
+  if (all.length && !tasks.length) {
+    return (
+      <Stack gap="lg">
+        {filters}
+        <Section title="TASKS">
+          <EmptyLine>Nothing matches this filter.</EmptyLine>
+        </Section>
+      </Stack>
+    )
+  }
   if (!tasks.length) {
     return (
       <Section title="TASKS">
@@ -837,6 +967,7 @@ export function Board({ onOpen }: { onOpen: (peerId: string) => void }) {
   }
   return (
     <Stack gap="lg">
+      {filters}
       {BOARD_COLS.map((c) => {
         const list = tasks.filter((t) => col(t) === c.key)
         return (
@@ -858,6 +989,7 @@ export function Board({ onOpen }: { onOpen: (peerId: string) => void }) {
                     {t.direction === 'out' ? `You → ${t.peerName}` : `${t.peerName} → you`} · <RelativeTime at={t.updatedAt} muted />
                     {t.progressNote ? ` · ${t.progressNote}` : ''}
                   </Text>
+                  {c.key !== 'done' || t.due ? <DueLine t={t} /> : null}
                   <Row gap="xs" wrap>
                     {t.direction === 'in' && t.wasDelivered && t.status !== 'closed'
                       ? BOARD_COLS.filter((x) => x.key !== c.key).map((x) => (

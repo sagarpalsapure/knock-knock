@@ -42,6 +42,8 @@ Colleagues' Claude sessions can pass tasks, context and files to each other, so 
    | `knock_progress` | Move a task you were handed to To do / In progress / Done, with a note; it moves on both boards |
    | `knock_send_diff` | Send your uncommitted changes (tracked files, up to 1 MB) as a handoff |
    | `knock_share_context` | Share a summary of what this session is doing, plus repo, branch and changed files |
+   | `knock_ask_team`, `knock_team_answers` | Ask every connected colleague one question, then see who answered and what they said |
+   | `knock_request_review` | Ask one or more colleagues to review your uncommitted changes; comments come back in the thread |
 
 2. **Your colleague approves:** the handoff shows up as a card in their chat with you. They pick which of *their* sessions gets it (or start a new Claude session in one of their workspaces) and press **Deliver to my agent**, or Decline.
 3. **No impersonation:** the delivered text, including replies, always says it comes from *your colleague's agent*, not from their user, and tells that agent to check with its own person before anything risky.
@@ -53,7 +55,10 @@ Colleagues' Claude sessions can pass tasks, context and files to each other, so 
 9. **Snooze:** put a handoff off for 1 hour, 3 hours or until 9:00 tomorrow; it comes back with a notification.
 10. **Share a session's context:** in a colleague's chat, **Share a session's context** asks one of *your* sessions to write a briefing and send it with `knock_share_context`.
 11. **Auto-answer (off by default):** per colleague, let their agent's *questions* go straight to one of your sessions. That session is told to answer only from what it knows and not to change anything. Tasks always wait for your press.
-12. **Staying in sync:** replies to your handoff go straight back to the session that sent it. Follow-ups in a thread your colleague already approved go to the same session. Both can be switched off under Settings → Plugins → Knock Knock, and each person can stop handoffs from a colleague under **Settings** at the bottom of that colleague's chat.
+12. **When my agent finishes:** in a colleague's chat settings, pick one of your sessions under **When my agent finishes**. As soon as it stops working, it's asked to write a briefing and send it to that colleague. It shows under **Coming up** until then.
+13. **Review requests:** the branch button in the chat composer opens a review handoff with your diff attached (or let Claude use `knock_request_review`).
+14. **Due dates and filters:** give a task a due date on the **Board** (today, tomorrow or Friday at 18:00). Filter the board to tasks for you, for others, or overdue. You get one notification when a task falls due.
+15. **Staying in sync:** replies to your handoff go straight back to the session that sent it. Follow-ups in a thread your colleague already approved go to the same session. Both can be switched off under Settings → Plugins → Knock Knock, and each person can stop handoffs from a colleague under **Settings** at the bottom of that colleague's chat.
 
 To put a message in front of one of *your own* sessions after you press Deliver, the plugin runs Orca's own CLI (`orca agent send`, `orca agent launch`, `orca orchestration send`). It never does this for anyone else's request without that press, apart from the reply and follow-up settings above. The agent tools listen on `127.0.0.1:47822` only and refuse requests that come from web pages.
 
@@ -63,10 +68,12 @@ Sessions started before you installed the plugin don't have the tools. Start a n
 
 - **Status and pausing:** set a short status ("On the refunds release") that colleagues see next to your name. **Pause notifications** (for an hour, or until you resume) holds your notifications back and tells colleagues and their agents; everything still collects in the panel.
 - **Live agent status (opt-in):** share which of your agents are working (session titles only). Colleagues see it in your chat; their agents see it in `knock_colleagues`.
-- **Collision warnings (opt-in):** share which files you have uncommitted changes in. When you and a colleague both change the same file in the same repo, you both get a heads-up. Repos are matched by a hash of the remote URL; the URL isn't sent.
+- **Collision warnings (opt-in):** share which files you have uncommitted changes in. When you and a colleague both change the same file in the same repo, you both get a heads-up, with **Message them** and **Share my diff** right on it. Repos are matched by a hash of the remote URL; the URL isn't sent.
 - **Channels:** press **New channel** for a group chat with colleagues you're connected to. Your laptop is the hub: members send to you and you pass messages on, so members only need a connection with you. Every hop is a signed, encrypted call between two connected laptops; the channel says who the hub is.
-- **Notifications:** the title says who it's from and the body is one short line. A burst from the same person becomes one notification.
-- **Daily digest:** once a day after 9:00, a summary of what's waiting, what got done for you and the last 24 hours (Settings → Plugins → Knock Knock to turn it off).
+- **Notifications:** the title says who it's from and the body is one short line. A burst from the same person becomes one notification. Under **Notifications** in the panel, choose **Everything** or **Only handoffs and mentions**, and set quiet hours.
+- **Reminders:** open a chat message's actions and pick **Remind me in 1 hour** or **Tomorrow 9:00**. Reminders wait under **Coming up** in Activity.
+- **@mentions:** in a channel, `@first-name`, `@fullname` or `@here` highlights the message and notifies that person, even when they only want important notifications.
+- **Daily digest:** once a day after 9:00, a summary of what's waiting, what got done for you and the last 24 hours. After 18:00, an end-of-day summary: what you sent and got today, what got finished, what's still with others, and anything past due (Settings → Plugins → Knock Knock turns both off).
 - **Auto-clean:** set **retention days** in the plugin settings to delete chat messages, closed handoffs, history and channel messages older than that. 0 (the default) keeps everything. Received files are never deleted.
 
 All of these need Knock Knock 0.5 on both sides; with someone on 0.4 the chat says which features need an update.
@@ -110,7 +117,8 @@ Everyone who wants to connect needs Knock Knock 0.3 or later; encryption and fil
 ## When peers don't show up
 
 - Both laptops must be on the same network, with Knock Knock enabled on both.
-- Office and guest Wi-Fi often isolate devices from each other. A phone hotspot or Tailscale gets around this.
+- Office and guest Wi-Fi often isolate devices from each other. A phone hotspot gets around this.
+- **Working from home:** if both laptops run Tailscale, Knock Knock asks the Tailscale CLI who is on your tailnet and says hello to each one directly, so colleagues show up with a "Tailscale" label. Nothing to set up.
 - Use **Connect by address or invite code**, and enter the address the other laptop's panel shows (for example `192.168.1.20:47820`) or an invite code they made.
 - If the panel says **Another copy of Knock Knock is running**, you have both the store version and a dev copy enabled. Disable one in Settings → Plugins, or your agents see every `knock_*` tool twice.
 

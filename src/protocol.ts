@@ -1,5 +1,8 @@
 // The panel <-> worker contract, declared once: src/panel.tsx and src/worker.ts both read it.
-export {}
+
+/** A task past its due date and not finished: one rule for the Board, the evening digest and the "Due now" nudge. */
+export const isOverdue = (t: HandoffThread, now = Date.now()) =>
+  !!t.due && t.due < now && t.status !== 'closed' && t.status !== 'declined' && t.status !== 'failed' && t.progress !== 'done'
 
 declare global {
   /** Another Orca running Knock Knock on the same network. */
@@ -15,6 +18,45 @@ declare global {
     v?: number
     /** Runs a Knock Knock too old to connect to (before 0.3). */
     outdated?: boolean
+    /** Found through Tailscale rather than this Wi-Fi. */
+    via?: 'tailscale'
+  }
+
+  /** A nudge you set on a message or for yourself; only on this laptop. */
+  interface Reminder {
+    id: string
+    text: string
+    due: number
+    createdAt: number
+    peerId?: string
+    peerName?: string
+    roomId?: string
+    messageId?: string
+  }
+
+  /** "When this agent session finishes, send its summary to this colleague." */
+  interface Watch {
+    id: string
+    sessionId: string
+    title: string
+    peerId: string
+    peerName: string
+    note: string
+    createdAt: number
+    /** Seen working since it was set up; it fires when it stops. */
+    sawBusy: boolean
+  }
+
+  /** important: only handoffs, knocks, mentions and reminders. Quiet hours hold everything back. */
+  interface NotifyPrefs {
+    level: 'all' | 'important'
+    quiet: { on: boolean; from: number; to: number }
+  }
+
+  interface ExtrasState {
+    reminders: Reminder[]
+    watches: Watch[]
+    prefs: NotifyPrefs
   }
 
   type LinkState = 'outgoing' | 'incoming' | 'connected'
@@ -111,6 +153,8 @@ declare global {
     mine: boolean
     text: string
     at: number
+    /** Calls you out by name, @here or @everyone. */
+    mention?: boolean
   }
 
   interface Room {
@@ -128,6 +172,8 @@ declare global {
   interface Digest {
     at: number
     lines: string[]
+    /** morning: what's waiting. evening: what happened today and what is still open. */
+    kind?: 'morning' | 'evening'
   }
 
   interface SearchHit {
@@ -204,6 +250,10 @@ declare global {
     autoAnswered?: boolean
     /** Waiting in the outbox for them to come online. */
     queued?: boolean
+    /** A due date you set for a task (this laptop only). */
+    due?: number
+    /** The due date the "Due now" nudge was sent for; a new due date sends a new one. */
+    dueNotified?: number
   }
 
   type HistoryEventKind =
@@ -277,6 +327,7 @@ declare global {
     collisions: Collision[]
     digest: Digest | null
     rooms: Room[]
+    extras?: ExtrasState
   }
 }
 
@@ -346,6 +397,13 @@ declare module 'orca' {
     'templates.delete': { input: { id: string }; output: HandoffTemplate[] }
     'notes.get': { input: { peerId: string }; output: SharedNote[] }
     'notes.add': { input: { peerId: string; text: string }; output: SharedNote[] }
+    'reminder.add': { input: { text: string; due: number; peerId?: string | null; roomId?: string | null; messageId?: string | null }; output: LanState }
+    'reminder.remove': { input: { id: string }; output: LanState }
+    /** When that agent session stops working, ask it to send its summary to the colleague. */
+    'watch.add': { input: { sessionId: string; title?: string; peerId: string; note?: string }; output: LanState }
+    'watch.remove': { input: { id: string }; output: LanState }
+    'notify.set': { input: { level?: NotifyPrefs['level']; quiet?: Partial<NotifyPrefs['quiet']> }; output: LanState }
+    'handoff.due': { input: { threadId: string; due: number | null }; output: HandoffState }
   }
   interface PluginPanelEvents {
     /** The whole picture, posted whenever peers, links or unread counts change. */

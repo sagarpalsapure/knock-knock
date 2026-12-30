@@ -13,6 +13,9 @@ import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { hostname, userInfo } from 'node:os'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { setupArchive } from './archive'
+import { allows, setupExtras, type NotifyCategory } from './extras'
+import { execFile } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { V5, plain, type OutRef, type PeerCtx } from './ctx'
 import { checkWire, readForSend, reveal, saveIncoming, formatSize } from './files'
 import { setupHandoffs } from './handoffs'
@@ -70,6 +73,8 @@ const cleanups = new Set<() => unknown>()
 
 export default function activate(orca: OrcaWorkerApi): void {
   const peers = new Map<string, LanPeer>()
+  /** Peers found through Tailscale (their /hello answered on a tailnet address). */
+  const viaTailscale = new Set<string>()
   let links: Record<string, StoredLink> = {}
   let selfId = ''
   let displayName = ''
@@ -121,8 +126,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     const body = p.bodies.length > 1 ? `${p.bodies.length} new · ${last}` : last
     void orca.host.call('notifications.show', { title: p.title, body: body || undefined }).catch(() => {})
   }
-  const notify = (title: string, body?: string) => {
-    if (presence?.focused()) return
+  /** Whether a notification in this category would be shown right now (not focused, prefs allow it). */
+  const canNotify = (cat: NotifyCategory) => !presence?.focused() && (!extras || allows(extras.prefs(), cat))
+  const notify = (title: string, body?: string, cat: NotifyCategory = 'message') => {
+    if (!canNotify(cat)) return
     const key = title
     const line = (body ?? '').replace(/\s+/g, ' ').trim()
     const short = line.length > 120 ? `${line.slice(0, 119)}…` : line
@@ -178,8 +185,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         const l = links[p.id]
         // A linked peer always shows the name and address it proved, never a beacon's.
         return l
-          ? { ...p, name: l.name, ip: l.ip, port: l.port, online: isOnline(p), outdated: false }
-          : { ...p, online: isOnline(p), outdated: (p.v ?? 0) < MIN_PROTOCOL }
+          ? { ...p, name: l.name, ip: l.ip, port: l.port, online: isOnline(p), outdated: false, ...(viaTailscale.has(p.id) ? { via: 'tailscale' as const } : {}) }
+          : { ...p, online: isOnline(p), outdated: (p.v ?? 0) < MIN_PROTOCOL, ...(viaTailscale.has(p.id) ? { via: 'tailscale' as const } : {}) }
       })
       .filter((p) => p.online || links[p.id])
       .sort((a, b) => a.name.localeCompare(b.name))
@@ -206,7 +213,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       status: presence?.status() ?? { text: '', focus: false, until: null, shareAgents: false, shareEdits: false },
       collisions: presence?.collisions() ?? [],
       digest: archive?.digest() ?? null,
-      rooms: rooms?.list() ?? []
+      rooms: rooms?.list() ?? [],
+      extras: extras?.view()
     }
   }
 
@@ -321,7 +329,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (now - (lastWarning.get(peerId) ?? 0) < 60000) return
     lastWarning.set(peerId, now)
     log(`ignored ${ip} claiming to be ${l.name}`)
-    notify('Knock Knock security', `Blocked ${ip} pretending to be ${l.name}`)
+    notify('Knock Knock security', `Blocked ${ip} pretending to be ${l.name}`, 'important')
   }
 
   function address(peerId: string): { ip: string; port: number } {
@@ -399,7 +407,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         if (err) delete m.status
         else m.status = m.status === 'read' ? 'read' : 'sent'
       })
-      if (err) notify(links[peerId]?.name ?? 'Knock Knock', `Couldn't deliver: ${err.message}`)
+      if (err) notify(links[peerId]?.name ?? 'Knock Knock', `Couldn't deliver: ${err.message}`, 'important')
     }
     if (ref?.threadId) await handoffs.outboxResult(ref, err)
     changed()
@@ -479,6 +487,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     log
   })
   cleanups.add(() => archive.stop())
+  const extras = setupExtras({ ...peerCtx, canNotify, shareContext: (peerId, sessionId, note) => handoffs.shareContext(peerId, sessionId, note) })
+  cleanups.add(() => extras.stop())
 
   node.handle('/hello', async (body, { ip }) => {
     if (body.from) sawPeer(fromBody(body, ip))
@@ -538,7 +548,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       delete l.myPriv
       await saveLinks()
       proven(p.id, ip, p.port)
-      notify(l.name, 'You are connected')
+      notify(l.name, 'You are connected', 'important')
       return new SignedReply({ ok: true, status: 'connected', pub: l.myPub }, key, nonce)
     }
     if (l?.state === 'incoming' && (l.ip !== ip || l.port !== p.port)) throw new Error('busy')
@@ -563,14 +573,14 @@ export default function activate(orca: OrcaWorkerApi): void {
       // They pasted the invite code this person shared: accept for them once this answer is out.
       setTimeout(() => {
         accept(p.id)
-          .then(() => notify(p.name, 'Joined with your invite code'))
+          .then(() => notify(p.name, 'Joined with your invite code', 'important'))
           .catch((e) => log(`invite accept failed: ${(e as Error).message}`))
       }, 50)
       changed()
       return { ok: true, status: 'pending' }
     }
     changed()
-    notify(p.name, 'Wants to connect')
+    notify(p.name, 'Wants to connect', 'important')
     return { ok: true, status: 'pending' }
   })
 
@@ -594,7 +604,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     await saveLinks()
     raiseProtocol(f.peerId, _body.v)
     proven(f.peerId, f.ip, f.port, f.name)
-    notify(l.name, 'Accepted your knock')
+    notify(l.name, 'Accepted your knock', 'important')
     return { ok: true }
   })
 
@@ -604,7 +614,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     delete links[f.peerId]
     await saveLinks()
     changed()
-    notify(l.name, 'Declined your knock')
+    notify(l.name, 'Declined your knock', 'important')
     return { ok: true }
   })
 
@@ -830,6 +840,99 @@ export default function activate(orca: OrcaWorkerApi): void {
     invite = null
     return changed()
   })
+  orca.panels.handle('reminder.add', async (input) => {
+    await extras.addReminder(input)
+    return state()
+  })
+  orca.panels.handle('reminder.remove', async ({ id }) => {
+    await extras.removeReminder(id)
+    return state()
+  })
+  orca.panels.handle('watch.add', async (input) => {
+    await extras.addWatch(input)
+    return state()
+  })
+  orca.panels.handle('watch.remove', async ({ id }) => {
+    await extras.removeWatch(id)
+    return state()
+  })
+  orca.panels.handle('notify.set', async (input) => {
+    await extras.setPrefs(input)
+    return state()
+  })
+
+  // ---- Tailscale ---------------------------------------------------------------------------
+  // Broadcast beacons don't cross Tailscale, so ask its CLI who is on the tailnet and say hello to
+  // each of them directly. Answers are as unproven as a beacon: a linked colleague's address still
+  // changes only through a signed /verify.
+  const TS_SCAN_MS = 60000
+  const TS_PING_MS = 6000
+  const tailscaleHits = new Map<string, number>()
+  function tailscaleCli(): string | null {
+    const env = process.env.KNOCK_TAILSCALE_CLI
+    if (env !== undefined) return env || null
+    for (const p of ['/usr/local/bin/tailscale', '/opt/homebrew/bin/tailscale', '/Applications/Tailscale.app/Contents/MacOS/Tailscale', '/usr/bin/tailscale']) {
+      if (existsSync(p)) return p
+    }
+    return null
+  }
+  function tailscalePeers(): Promise<string[]> {
+    const cli = tailscaleCli()
+    if (!cli) return Promise.resolve([])
+    return new Promise((resolve) => {
+      execFile(cli, ['status', '--json'], { timeout: 5000, maxBuffer: 4 * 1024 * 1024 }, (_err, out) => {
+        try {
+          const j = JSON.parse(String(out)) as { BackendState?: string; Self?: { TailscaleIPs?: string[] }; Peer?: Record<string, { Online?: boolean; TailscaleIPs?: string[] }> }
+          if (j.BackendState && j.BackendState !== 'Running') return resolve([])
+          const mine = new Set(j.Self?.TailscaleIPs ?? [])
+          const ips = Object.values(j.Peer ?? {})
+            .filter((p) => p && p.Online !== false)
+            .map((p) => (p.TailscaleIPs ?? []).find((ip) => /^\d+\.\d+\.\d+\.\d+$/.test(ip) && isLocalNetwork(ip) && !mine.has(ip)))
+            .filter((ip): ip is string => !!ip)
+          resolve([...new Set(ips)].slice(0, 64))
+        } catch {
+          resolve([])
+        }
+      })
+    })
+  }
+  async function helloTailscale(ip: string, port: number) {
+    try {
+      const res = await postJson(ip, port, '/hello', { from: from() }, 1500)
+      const f = res.from as Record<string, unknown> | undefined
+      if (!f || typeof f.id !== 'string' || !f.id || f.id.length > 64 || f.id === selfId) throw new Error('not knock knock')
+      const p = Number(f.port) || port
+      tailscaleHits.set(ip, p)
+      // A linked colleague still answering at their linked address (the office LAN): keep using it, or
+      // the link would swap between the two addresses on every verify.
+      const link = links[f.id]
+      const prev = peers.get(f.id)
+      if (link && link.ip !== ip && prev && isOnline(prev) && prev.ip === link.ip) {
+        if (viaTailscale.delete(f.id)) changed()
+        return
+      }
+      viaTailscale.add(f.id)
+      sawPeer({ id: f.id, name: String(f.name ?? 'Orca').slice(0, 80), host: String(f.host ?? '').slice(0, 80), ip, port: p, v: Number(f.v) || 0 })
+    } catch {
+      tailscaleHits.delete(ip)
+    }
+  }
+  function startTailscale() {
+    if (!tailscaleCli()) return
+    const port = Number(process.env.KNOCK_TAILSCALE_PORT) || PREFERRED_HTTP_PORT
+    const scan = async () => {
+      for (const ip of await tailscalePeers()) if (!tailscaleHits.has(ip)) void helloTailscale(ip, port)
+    }
+    void scan()
+    const a = setInterval(() => void scan(), TS_SCAN_MS)
+    const b = setInterval(() => {
+      for (const [ip, p] of tailscaleHits) void helloTailscale(ip, p)
+    }, TS_PING_MS)
+    cleanups.add(() => {
+      clearInterval(a)
+      clearInterval(b)
+    })
+  }
   orca.panels.handle('link.accept', async ({ peerId }) => accept(peerId))
   orca.panels.handle('link.decline', async ({ peerId }) => dropLink(peerId))
   orca.panels.handle('link.disconnect', async ({ peerId }) => dropLink(peerId))
@@ -1086,6 +1189,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     await handoffs.start().catch((e) => log(`handoffs failed: ${(e as Error).message}`))
     await presence.start().catch((e) => log(`presence failed: ${(e as Error).message}`))
     await archive.start().catch((e) => log(`archive failed: ${(e as Error).message}`))
+    await extras.start().catch((e) => log(`extras failed: ${(e as Error).message}`))
+    startTailscale()
     changed()
     const retry = setInterval(() => {
       for (const peerId of outbox.peers()) if (links[peerId]?.state === 'connected') void flushOutbox(peerId)

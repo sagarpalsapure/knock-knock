@@ -3,6 +3,7 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { inboxRoot, safeName } from './files'
+import { isOverdue } from './protocol'
 
 const DAY = 24 * 3600 * 1000
 
@@ -18,7 +19,7 @@ export type ArchiveSources = {
   unread: () => number
   pruneHandoffs: (cutoff: number) => Promise<void>
   pruneRooms: (cutoff: number) => Promise<void>
-  notify: (title: string, body?: string) => void
+  notify: (title: string, body?: string, cat?: 'message' | 'important') => void
   focused: () => boolean
   changed: () => void
   log: (m: string) => void
@@ -152,7 +153,45 @@ export function setupArchive(src: ArchiveSources) {
     const files = count(['file_sent', 'file_received'])
     if (sent || got || files) lines.push(`Last 24 hours: ${sent} handoff${sent === 1 ? '' : 's'} sent, ${got} received, ${files} file${files === 1 ? '' : 's'} shared`)
     if (!lines.length) lines.push('All quiet: nothing waiting, nothing new in the last 24 hours.')
-    return { at: now, lines }
+    return { at: now, lines, kind: 'morning' }
+  }
+
+  /** End of day: what you handed off and got today, what got done, and what is still open. */
+  function buildEvening(now = Date.now()): Digest {
+    const start = new Date(now)
+    start.setHours(0, 0, 0, 0)
+    const today = src.history().filter((h) => h.at >= start.getTime())
+    const count = (k: HistoryEventKind[]) => today.filter((h) => k.includes(h.event)).length
+    const threads = src.threads()
+    const open = (t: HandoffThread) => t.status !== 'closed' && t.status !== 'declined' && t.status !== 'failed'
+    const doneByMe = threads.filter((t) => t.direction === 'in' && t.progress === 'done' && t.updatedAt >= start.getTime())
+    const doneForMe = threads.filter((t) => t.direction === 'out' && t.progress === 'done' && t.updatedAt >= start.getTime())
+    const waitingOnThem = threads.filter((t) => t.direction === 'out' && open(t) && t.progress !== 'done' && (t.remote === 'waiting' || t.remote === 'delivered'))
+    const waitingOnMe = threads.filter((t) => t.status === 'pending')
+    const overdue = threads.filter((t) => isOverdue(t, now))
+    const lines: string[] = []
+    const sent = count(['sent'])
+    const got = count(['received'])
+    lines.push(sent || got ? `Today: ${sent} handoff${sent === 1 ? '' : 's'} sent, ${got} received` : 'Today: no handoffs sent or received')
+    if (doneByMe.length) lines.push(`You finished: ${doneByMe.map((t) => `"${t.title}"`).join(', ')}`)
+    if (doneForMe.length) lines.push(`Done for you: ${doneForMe.map((t) => `"${t.title}" by ${t.peerName}`).join(', ')}`)
+    if (waitingOnThem.length) lines.push(`Still with others: ${waitingOnThem.slice(0, 4).map((t) => `"${t.title}" (${t.peerName})`).join(', ')}${waitingOnThem.length > 4 ? '…' : ''}`)
+    if (waitingOnMe.length) lines.push(`${waitingOnMe.length} handoff${waitingOnMe.length > 1 ? 's' : ''} still waiting for you`)
+    if (overdue.length) lines.push(`${overdue.length} task${overdue.length > 1 ? 's' : ''} past due`)
+    return { at: now, lines, kind: 'evening' }
+  }
+
+  async function eveningCheck() {
+    const on = (await orca.settings.get('dailyDigest').catch(() => true)) !== false
+    if (!on) return
+    const now = new Date()
+    const day = now.toDateString()
+    if (now.getHours() < 18 || (await orca.storage.get('eveningDay')) === day) return
+    await orca.storage.set('eveningDay', day)
+    digest = buildEvening()
+    await orca.storage.set('digest', digest as never)
+    src.changed()
+    src.notify('End of day', digest.lines.slice(0, 2).join(' · '))
   }
 
   async function dailyCheck() {
@@ -161,7 +200,8 @@ export function setupArchive(src: ArchiveSources) {
     const now = new Date()
     const day = now.toDateString()
     const last = await orca.storage.get('digestDay')
-    if (last === day || now.getHours() < 9) return
+    // After 18:00 the end-of-day digest covers the day, so it doesn't replace a catch-up seconds after it.
+    if (last === day || now.getHours() < 9 || now.getHours() >= 18) return
     await orca.storage.set('digestDay', day)
     digest = buildDigest()
     await orca.storage.set('digest', digest as never)
@@ -195,9 +235,10 @@ export function setupArchive(src: ArchiveSources) {
       const d = await orca.storage.get('digest')
       digest = d && typeof d === 'object' ? (d as unknown as Digest) : null
       await retention().catch((e) => src.log(`auto-clean: ${(e as Error).message}`))
-      void dailyCheck()
+      const digests = () => void dailyCheck().then(eveningCheck).catch((e) => src.log(`digest: ${(e as Error).message}`))
+      digests()
       timer = setInterval(() => {
-        void dailyCheck()
+        digests()
         if (new Date().getMinutes() < 10 && new Date().getHours() % 6 === 0) void retention().catch(() => {})
       }, 10 * 60 * 1000)
     },
@@ -219,6 +260,7 @@ export function setupArchive(src: ArchiveSources) {
     exportThread,
     exportRoom,
     retention,
-    buildDigest
+    buildDigest,
+    buildEvening
   }
 }

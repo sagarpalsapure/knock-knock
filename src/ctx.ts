@@ -17,7 +17,8 @@ export type PeerCtx = {
   /** Their protocol: 3 encrypted (0.4), 4 for 0.5 features. */
   pv: (peerId: string) => number
   me: () => { name: string }
-  notify: (title: string, body?: string) => void
+  /** `important`: still shown when the person only wants handoffs, knocks, mentions and reminders. */
+  notify: (title: string, body?: string, cat?: 'message' | 'important') => void
   log: (m: string) => void
   changed: () => void
 }

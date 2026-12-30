@@ -62,6 +62,7 @@ import {
   openThread,
   pendingCount,
   PeerSettings,
+  prefillHandoff,
   reacting,
   ReactionRow,
   ThreadCard,
@@ -377,6 +378,7 @@ function StatusLine({ s }: { s: LanState }) {
               </Row>
             </Row>
           )}
+          <NotifyPrefsBox prefs={s.extras?.prefs ?? null} />
           <Separator />
           <Stack gap="sm">
             <Switch label="Share which of my agents are working" checked={status.shareAgents} onChange={(v) => void save({ shareAgents: v })} />
@@ -388,11 +390,80 @@ function StatusLine({ s }: { s: LanState }) {
   )
 }
 
+const HOURS = Array.from({ length: 24 }, (_, h) => ({ value: String(h), label: `${String(h).padStart(2, '0')}:00` }))
+
+/** What to be told about, and hours when nothing should ping. */
+function NotifyPrefsBox({ prefs }: { prefs: NotifyPrefs | null }) {
+  if (!prefs) return null
+  const save = (input: { level?: NotifyPrefs['level']; quiet?: Partial<NotifyPrefs['quiet']> }) =>
+    run('notify', async () => set(lan, await plugin.request('notify.set', input)))
+  return (
+    <Stack gap="sm">
+      <Select
+        label="Notify me about"
+        value={prefs.level}
+        options={[
+          { value: 'all', label: 'Everything' },
+          { value: 'important', label: 'Handoffs, knocks, mentions and reminders' }
+        ]}
+        onChange={(v) => void save({ level: v as NotifyPrefs['level'] })}
+      />
+      <Switch label="Quiet hours" checked={prefs.quiet.on} onChange={(v) => void save({ quiet: { on: v } })} />
+      {prefs.quiet.on ? (
+        <Row gap="sm">
+          <Box grow>
+            <Select label="From" value={String(prefs.quiet.from)} options={HOURS} onChange={(v) => void save({ quiet: { from: Number(v) } })} />
+          </Box>
+          <Box grow>
+            <Select label="To" value={String(prefs.quiet.to)} options={HOURS} onChange={(v) => void save({ quiet: { to: Number(v) } })} />
+          </Box>
+        </Row>
+      ) : null}
+    </Stack>
+  )
+}
+
+/** Reminders you set on messages, and agents you asked to report to someone when they finish. */
+function PendingCard({ x }: { x: ExtrasState }) {
+  if (!x.reminders.length && !x.watches.length) return null
+  return (
+    <Section title="COMING UP">
+      <Stack gap="xs">
+        {x.reminders.map((r) => (
+          <Row key={r.id} gap="sm" align="center">
+            <Box grow paddingX="sm">
+              <Text size="sm">{r.peerName ? `${r.peerName}: ${r.text}` : r.text}</Text>
+              <Text size="xs" muted>
+                Reminder · {dayLabel(r.due) === 'Today' ? timeOf(r.due) : `${dayLabel(r.due)} ${timeOf(r.due)}`}
+              </Text>
+            </Box>
+            <IconButton icon="close" label="Remove reminder" size="sm" variant="ghost" onPress={() => run('rem', async () => set(lan, await plugin.request('reminder.remove', { id: r.id })))} />
+          </Row>
+        ))}
+        {x.watches.map((w) => (
+          <Row key={w.id} gap="sm" align="center">
+            <Box grow paddingX="sm">
+              <Text size="sm">
+                When "{w.title}" finishes, send its summary to {w.peerName}
+              </Text>
+              <Text size="xs" muted>
+                {w.sawBusy ? 'Working now' : 'Waiting for it to start'}
+                {w.note ? ` · ${w.note}` : ''}
+              </Text>
+            </Box>
+            <IconButton icon="close" label="Cancel" size="sm" variant="ghost" onPress={() => run('watch', async () => set(lan, await plugin.request('watch.remove', { id: w.id })))} />
+          </Row>
+        ))}
+      </Stack>
+    </Section>
+  )
+}
+
 /** The daily catch-up, at the top of Activity. */
 function DigestCard({ d }: { d: Digest }) {
   return (
     <Section
-      title="CATCH UP"
+      title={d.kind === 'evening' ? 'END OF DAY' : 'CATCH UP'}
       note={
         <Button size="xs" variant="ghost" onPress={() => run('digest', async () => set(lan, await plugin.request('digest.dismiss')))}>
           Dismiss
@@ -504,7 +575,7 @@ function NearbyRow({ peer, link }: { peer: LanPeer; link: LanLink | undefined })
               {peer.name}
             </Text>
             <Text muted size="xs" truncate>
-              {peer.outdated ? 'needs Knock Knock 0.3 or later' : `${peer.ip}:${peer.port}`}
+              {peer.outdated ? 'needs Knock Knock 0.3 or later' : `${peer.via === 'tailscale' ? 'Tailscale · ' : ''}${peer.ip}:${peer.port}`}
             </Text>
           </Box>
         </Row>
@@ -769,6 +840,22 @@ function Home({ s, colleagues }: { s: LanState; colleagues: Colleague[] }) {
 
 type Item = { at: number; key: string; msg?: ChatMessage; thread?: HandoffThread }
 
+/** Tomorrow at this hour, local time. */
+function tomorrowAt(hour: number): number {
+  const d = new Date()
+  d.setDate(d.getDate() + 1)
+  d.setHours(hour, 0, 0, 0)
+  return d.getTime()
+}
+
+function remindMe(peerId: string, m: ChatMessage, due: number) {
+  const text = m.file ? `File: ${m.file.name}` : m.text.split('\n')[0].slice(0, 200)
+  return run('remind', async () => {
+    set(lan, await plugin.request('reminder.add', { text, due, peerId, messageId: m.id }))
+    set(actionsFor, null)
+  })
+}
+
 const TICK: Record<NonNullable<ChatMessage['status']>, string> = { queued: 'queued', sent: 'sent', read: 'seen' }
 
 function MessageBody({ m, name, peerId, v5 }: { m: ChatMessage; name: string; peerId: string; v5: boolean }) {
@@ -845,6 +932,12 @@ function MessageBody({ m, name, peerId, v5 }: { m: ChatMessage; name: string; pe
               Edit
             </Button>
           ) : null}
+          <Button size="xs" variant="ghost" onPress={() => remindMe(peerId, m, Date.now() + 3600000)}>
+            Remind me in 1 hour
+          </Button>
+          <Button size="xs" variant="ghost" onPress={() => remindMe(peerId, m, tomorrowAt(9))}>
+            Tomorrow 9:00
+          </Button>
           {mine && v5 ? (
             <Button
               size="xs"
@@ -987,6 +1080,20 @@ function Composer({ peerId, name, link }: { peerId: string; name: string; link: 
           <IconButton icon="code" label="Code snippet" size="sm" variant={m === 'code' ? 'solid' : 'ghost'} onPress={() => toggle('code')} />
           <IconButton icon="bot" label={`Ask ${name}'s agent`} size="sm" variant={m === 'ask' ? 'solid' : 'ghost'} onPress={() => toggle('ask')} />
           <IconButton icon="rocket" label={`Hand off to ${name}'s agent`} size="sm" variant="ghost" onPress={() => set(mode, 'handoff')} />
+          <IconButton
+            icon="branch"
+            label={`Ask ${name} to review my changes`}
+            size="sm"
+            variant="ghost"
+            onPress={() => {
+              set(mode, 'handoff')
+              void prefillHandoff({
+                kind: 'task',
+                title: 'Review my changes',
+                body: 'Please review the attached diff.\n\nFocus on: correctness, edge cases, naming.\n\nReply with what to change, or "looks good".'
+              })
+            }}
+          />
         </Toolbar>
         <Row gap="sm" align="center">
           <Text muted size="xs">
@@ -1094,9 +1201,36 @@ function Conversation({ s, peerId }: { s: LanState; peerId: string }) {
         {s.collisions
           .filter((c) => c.peerId === peerId)
           .map((c) => (
-            <Text key={c.repo} size="xs" tone="warning">
-              {collisionText(c)}
-            </Text>
+            <Row key={c.repo} gap="xs" align="center" wrap>
+              <Text size="xs" tone="warning">
+                {collisionText(c)}
+              </Text>
+              <Button
+                size="xs"
+                variant="ghost"
+                onPress={() => {
+                  set(mode, 'message')
+                  set(draft, `Heads-up: we're both editing ${c.files.slice(0, 3).join(', ')} in ${c.repo}. Want to sync before one of us commits?`)
+                }}
+              >
+                Message them
+              </Button>
+              <Button
+                size="xs"
+                variant="ghost"
+                onPress={() => {
+                  set(mode, 'handoff')
+                  void prefillHandoff({
+                    kind: 'context',
+                    title: `My changes in ${c.repo}`,
+                    body: `We're both editing ${c.files.slice(0, 3).join(', ')}. Here is my uncommitted diff so your agent can work around it.`,
+                    repo: c.repo
+                  })
+                }}
+              >
+                Share my diff
+              </Button>
+            </Row>
           ))}
         {link && link.state !== 'connected' && link.code ? <PairingCode code={link.code} state={link.state} /> : null}
         <ErrorLine />
@@ -1228,6 +1362,7 @@ export default function Panel() {
       ) : null}
       {current === 'history' ? (
         <Stack gap="lg">
+          {s.extras ? <PendingCard x={s.extras} /> : null}
           {s.digest ? <DigestCard d={s.digest} /> : null}
           <HistoryTab colleagues={colleagues} />
         </Stack>

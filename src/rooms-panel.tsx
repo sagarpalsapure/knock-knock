@@ -156,8 +156,14 @@ export function RoomView({ roomId, meName }: { roomId: string; meName: string })
               return (
                 <Stack key={m.id} gap="sm">
                   {newDay ? <Divider label={dayLabel(m.at)} /> : null}
-                  <MessageRow name={m.mine ? meName : m.author} at={m.at} compact={compact}>
-                    <Text size="sm">{m.text}</Text>
+                  <MessageRow name={m.mine ? meName : m.author} at={m.at} compact={compact && !m.mention} meta={m.mention && !m.mine ? 'mentioned you' : undefined}>
+                    {m.mention && !m.mine ? (
+                      <Box padding="sm" radius="md" background="muted" border="accent">
+                        <Text size="sm">{m.text}</Text>
+                      </Box>
+                    ) : (
+                      <Text size="sm">{m.text}</Text>
+                    )}
                   </MessageRow>
                 </Stack>
               )
