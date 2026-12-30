@@ -270,7 +270,7 @@ declare global {
   type HandoffTarget = { type: 'session'; sessionId: string } | { type: 'new'; worktreeId: string; agent?: string }
 
   interface LanState {
-    me: { id: string; name: string; ips: string[]; port: number | null; error: string | null; notice: string | null }
+    me: { id: string; name: string; ips: string[]; port: number | null; error: string | null; notice: string | null; invite?: { code: string; until: number } | null }
     peers: LanPeer[]
     links: LanLink[]
     status: MyStatus
@@ -285,6 +285,8 @@ declare module 'orca' {
     'state.get': { output: LanState }
     'peer.connect': { input: { peerId: string }; output: LanState }
     'peer.connectAddress': { input: { address: string }; output: LanState }
+    'invite.create': { output: LanState }
+    'invite.cancel': { output: LanState }
     'link.accept': { input: { peerId: string }; output: LanState }
     'link.decline': { input: { peerId: string }; output: LanState }
     'link.disconnect': { input: { peerId: string }; output: LanState }

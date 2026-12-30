@@ -103,6 +103,47 @@ const LANGS = [
   'text'
 ]
 const address = atom('address', '')
+
+/** One code a colleague pastes to connect without waiting for Accept. */
+function InviteBox({ invite }: { invite: { code: string; until: number } | null }) {
+  if (!invite) {
+    return (
+      <Row gap="sm" align="center">
+        <Box grow>
+          <Text muted size="sm">
+            Skip the wait: share a one-time code and they join without you pressing Accept.
+          </Text>
+        </Box>
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={read(busy) === 'invite'}
+          onPress={() => run('invite', async () => set(lan, await plugin.request('invite.create')))}
+        >
+          Create invite code
+        </Button>
+      </Row>
+    )
+  }
+  return (
+    <Box radius="md" padding="sm" background="card" border gap="xs">
+      <Row gap="sm" align="center">
+        <Box grow>
+          <Text size="sm" weight="semibold">
+            Invite code
+          </Text>
+        </Box>
+        <Button size="xs" variant="ghost" onPress={() => run('invite', async () => set(lan, await plugin.request('invite.cancel')))}>
+          Cancel
+        </Button>
+      </Row>
+      <CodeView code={invite.code} label="Invite code" />
+      <Text muted size="xs">
+        Send it to one colleague. They paste it below on their laptop. Works once, until {timeOf(invite.until)}.
+      </Text>
+    </Box>
+  )
+}
 const tab = atom('tab', 'chats', { persist: 'plugin' })
 /** Pinned colleagues stay at the top of the chat list. */
 const inboxFilter = atom<'all' | 'unread' | 'dms' | 'channels'>('inboxFilter', 'all', { persist: 'plugin' })
@@ -625,6 +666,7 @@ function Home({ s, colleagues }: { s: LanState; colleagues: Colleague[] }) {
       ) : (
         <>
           {s.me.error ? <NoticeLine text={s.me.error} /> : null}
+          {read(handoffs)?.agentTools.error ? <NoticeLine text={read(handoffs)!.agentTools.error!} /> : null}
           {s.me.notice ? (
             <NoticeLine text={s.me.notice} action="Got it" onAction={() => void run('notice', async () => set(lan, await plugin.request('notice.dismiss')))} />
           ) : null}
@@ -688,13 +730,14 @@ function Home({ s, colleagues }: { s: LanState; colleagues: Colleague[] }) {
                 </Text>
               </Row>
             )}
-            <Collapsible title="Connect by address">
+            <Collapsible title="Connect by address or invite code">
               <Stack gap="sm">
+                <InviteBox invite={s.me.invite ?? null} />
                 <Row gap="xs" align="end">
                   <Box grow>
                     <Input
-                      label="Their address"
-                      placeholder="192.168.1.20 or 192.168.1.20:47820"
+                      label="Their address or invite code"
+                      placeholder="192.168.1.20 or an invite code"
                       value={read(address)}
                       onChange={(v) => set(address, v)}
                       onSubmit={() => run('address', async () => set(lan, await plugin.request('peer.connectAddress', { address: read(address) })))}

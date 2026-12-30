@@ -214,3 +214,8 @@ export function unseal(linkKey: string, box: string, aad: string): string {
 
 export const requestAad = (path: string, nonce: string) => `KK3-REQ\n${path}\n${nonce}`
 export const responseAad = (path: string, nonce: string) => `KK3-RESP\n${path}\n${nonce}`
+
+/** What a knock carries instead of an invite token: an HMAC keyed by the token over that knock's
+ *  own public key, nonce and sender id. The token never travels, and a swapped key fails. */
+export const inviteProof = (token: string, pub: string, nonce: string, peerId: string): string =>
+  createHmac('sha256', Buffer.from(token, 'hex')).update(`kk-invite|${pub}|${nonce}|${peerId}`).digest('hex')

@@ -1,7 +1,7 @@
 // A minimal MCP server (Streamable HTTP, JSON responses) that the worker runs on 127.0.0.1 only.
 // Orca offers it to the agents it launches (manifest `contributes.mcpServers`), so a Claude
 // session can send handoffs to a colleague with the knock_* tools.
-import { createServer, type IncomingMessage, type Server } from 'node:http'
+import { createServer, request, type IncomingMessage, type Server } from 'node:http'
 
 export const MCP_PORT = 47822
 const PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05']
@@ -54,9 +54,14 @@ export class McpServer {
       const server = createServer((req, res) => void this.onRequest(req, res))
       this.server = server
       server.once('error', (e: Error) => {
-        this.error = `Agent tools unavailable: port ${port} is in use (${e.message})`
-        this.log(this.error)
-        resolve()
+        void this.whoHolds(port).then((name) => {
+          this.error =
+            name === this.info.name
+              ? 'Another copy of Knock Knock is running in this Orca (for example the store version and a dev copy). Disable one in Settings → Plugins, or your agents see every tool twice and colleagues see you twice.'
+              : `Agent tools unavailable: port ${port} is in use (${e.message})`
+          this.log(this.error)
+          resolve()
+        })
       })
       server.listen(port, '127.0.0.1', () => {
         const addr = server.address()
@@ -64,6 +69,37 @@ export class McpServer {
         this.log(`mcp listening on 127.0.0.1:${this.port}`)
         resolve()
       })
+    })
+  }
+
+  /** The MCP server name answering on this port, if any (node:http, like the rest of the worker). */
+  private whoHolds(port: number): Promise<string | null> {
+    const body = JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: PROTOCOL_VERSIONS[0], capabilities: {}, clientInfo: { name: 'knock-knock-probe', version: '1' } }
+    })
+    return new Promise((resolve) => {
+      const req = request(
+        { host: '127.0.0.1', port, path: '/mcp', method: 'POST', timeout: 1500, headers: { 'content-type': 'application/json', accept: 'application/json' } },
+        (res) => {
+          const chunks: Buffer[] = []
+          res.on('data', (c: Buffer) => chunks.push(c))
+          res.on('end', () => {
+            try {
+              const j = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { result?: { serverInfo?: { name?: string } } }
+              resolve(j.result?.serverInfo?.name ?? null)
+            } catch {
+              resolve(null)
+            }
+          })
+          res.on('error', () => resolve(null))
+        }
+      )
+      req.on('timeout', () => req.destroy())
+      req.on('error', () => resolve(null))
+      req.end(body)
     })
   }
 

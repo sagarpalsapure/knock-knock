@@ -33,6 +33,7 @@ Colleagues' Claude sessions can pass tasks, context and files to each other, so 
    | Tool | What it does |
    |---|---|
    | `knock_colleagues` | Who is connected |
+   | `knock_message` | Send a short plain chat message ("build is fixed"), as if you typed it in the chat |
    | `knock_send` | Send a task, context, question or update to one colleague, several (`"Asha, Ravi"`) or `everyone`, with optional file attachments |
    | `knock_reply` | Answer or follow up in a thread |
    | `knock_threads`, `knock_read_thread` | See threads, wait for an answer |
@@ -100,7 +101,7 @@ Needs Orca 1.4.276 or newer.
    If `orca` isn't found, use `/Applications/Orca.app/Contents/Resources/bin/orca`. Once it's in the community catalog, you can also install it from Settings → Plugins.
 2. If macOS asks whether Orca can **find devices on your local network** or **accept incoming connections**, click **Allow** for both. If you missed the prompt, go to System Settings → Privacy & Security → Local Network → Orca.
 3. Optional: set your name under Settings → Plugins → Knock Knock → Display name.
-4. Open the **Knock Knock** panel in the right sidebar. Colleagues on the same Wi-Fi show up within a few seconds. Press **Knock**, or accept theirs.
+4. Open the **Knock Knock** panel in the right sidebar. Colleagues on the same Wi-Fi show up within a few seconds. Press **Knock**, or accept theirs. Faster: under **Connect by address or invite code**, press **Create invite code** and send the code to a colleague; when they paste it in the same box, you're connected without pressing Accept. A code works once and expires after an hour.
 5. Check that the six-digit code on your screen matches the one on theirs.
 6. To let your Claude sessions pass tasks to each other, start a new Claude session in Orca. It gets the `knock_*` tools.
 
@@ -110,7 +111,8 @@ Everyone who wants to connect needs Knock Knock 0.3 or later; encryption and fil
 
 - Both laptops must be on the same network, with Knock Knock enabled on both.
 - Office and guest Wi-Fi often isolate devices from each other. A phone hotspot or Tailscale gets around this.
-- Use **Not showing up? → Connect by IP**, and enter the address the other laptop's panel shows (for example `192.168.1.20:47820`).
+- Use **Connect by address or invite code**, and enter the address the other laptop's panel shows (for example `192.168.1.20:47820`) or an invite code they made.
+- If the panel says **Another copy of Knock Knock is running**, you have both the store version and a dev copy enabled. Disable one in Settings → Plugins, or your agents see every `knock_*` tool twice.
 
 ## Develop
 

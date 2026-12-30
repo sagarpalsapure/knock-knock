@@ -9,7 +9,7 @@
 //   never sent.
 // - A linked peer's address changes only after the new address answers a signed challenge
 //   (/verify), or when a correctly signed request arrives from it.
-import { randomBytes, randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { hostname, userInfo } from 'node:os'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { setupArchive } from './archive'
@@ -37,7 +37,7 @@ import {
   type SignedFrom,
   type Signer
 } from './lan'
-import { deriveLinkKey, isPublicKey, newKeyPair, NonceCache, pairingCode, verifyRequest, verifyResponse } from './secure'
+import { deriveLinkKey, inviteProof, isPublicKey, newKeyPair, NonceCache, pairingCode, verifyRequest, verifyResponse } from './secure'
 
 type StoredLink = {
   v: 2
@@ -200,7 +200,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       }))
       .sort((a, b) => b.since - a.since)
     return {
-      me: { id: selfId, name: me().name, ips: lanAddresses().map((a) => a.ip), port: node.port, error: node.error, notice },
+      me: { id: selfId, name: me().name, ips: lanAddresses().map((a) => a.ip), port: node.port, error: node.error, notice, invite: inviteView() },
       peers: peerList,
       links: linkList,
       status: presence?.status() ?? { text: '', focus: false, until: null, shareAgents: false, shareEdits: false },
@@ -457,7 +457,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     ...peerCtx,
     encrypted: (peerId) => (links[peerId]?.pv ?? 0) >= SEAL_PROTOCOL,
     mcpPort: envMcp !== undefined && envMcp !== '' ? Number(envMcp) : undefined,
-    presence: (peerId) => presence.of(peerId)
+    presence: (peerId) => presence.of(peerId),
+    chat: async (peerId, text) => (await sendChat(peerId, text)).how ?? 'sent'
   })
   cleanups.add(() => handoffs.stop())
   const archive = setupArchive({
@@ -483,6 +484,33 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (body.from) sawPeer(fromBody(body, ip))
     return { ok: true, from: from() }
   })
+
+  // An invite code (address/token) lets one person skip the Accept step: single use, one hour,
+  // in memory only, and dropped after a few wrong guesses so it can't be brute-forced on the LAN.
+  // The token itself never crosses the wire: the knock carries an HMAC of its own key, nonce and id
+  // keyed by the token, so someone who intercepts the knock can neither reuse the token nor swap the key.
+  const INVITE_MS = 60 * 60 * 1000
+  let invite: { token: string; until: number; misses: number } | null = null
+  function inviteView() {
+    if (!invite || invite.until <= Date.now() || !node.port) return null
+    const ip = lanAddresses()[0]?.ip
+    return ip ? { code: `${ip}:${node.port}/${invite.token}`, until: invite.until } : null
+  }
+  function useInvite(given: unknown, pub: string, nonce: string, peerId: string): boolean {
+    if (typeof given !== 'string' || !invite) return false
+    if (invite.until <= Date.now()) {
+      invite = null
+      return false
+    }
+    const a = Buffer.from(given.toLowerCase())
+    const b = Buffer.from(inviteProof(invite.token, pub, nonce, peerId))
+    if (a.length === b.length && timingSafeEqual(a, b)) {
+      invite = null
+      return true
+    }
+    if (++invite.misses >= 5) invite = null
+    return false
+  }
 
   // The knock: unsigned by nature. It may create a request, or finish a crossing knock that
   // came from the address we knocked, but never touches an existing connection.
@@ -531,6 +559,16 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     await saveLinks()
     peers.set(p.id, { ...p, lastSeen: Date.now(), online: true })
+    if (useInvite(body.invite, pub, nonce, p.id)) {
+      // They pasted the invite code this person shared: accept for them once this answer is out.
+      setTimeout(() => {
+        accept(p.id)
+          .then(() => notify(p.name, 'Joined with your invite code'))
+          .catch((e) => log(`invite accept failed: ${(e as Error).message}`))
+      }, 50)
+      changed()
+      return { ok: true, status: 'pending' }
+    }
     changed()
     notify(p.name, 'Wants to connect')
     return { ok: true, status: 'pending' }
@@ -684,7 +722,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   // ---- panel requests -------------------------------------------------------------------
-  async function connectTo(peerId: string): Promise<LanState> {
+  async function connectTo(peerId: string, inviteToken?: string): Promise<LanState> {
     const existing = links[peerId]
     if (existing?.state === 'connected') return state()
     if (existing?.state === 'incoming') return accept(peerId)
@@ -710,7 +748,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     await saveLinks()
     changed()
     try {
-      const a = await postJsonRaw(ip, port, '/connect', { from: from(), pub: kp.pub, nonce })
+      const a = await postJsonRaw(ip, port, '/connect', { from: from(), pub: kp.pub, nonce, ...(inviteToken ? { invite: inviteProof(inviteToken, kp.pub, nonce, selfId) } : {}) })
       if (a.json.status === 'connected') {
         // They had knocked on us too: their answer must be signed with the key we now share.
         const theirPub = a.json.pub
@@ -768,8 +806,8 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
   orca.panels.handle('peer.connect', async ({ peerId }) => connectTo(peerId))
   orca.panels.handle('peer.connectAddress', async ({ address: raw }) => {
-    const m = String(raw).trim().match(/^([^\s:]+)(?::(\d{1,5}))?$/)
-    if (!m) throw new Error('Use an address like 192.168.1.20 or 192.168.1.20:47820')
+    const m = String(raw).trim().match(/^([^\s:/]+)(?::(\d{1,5}))?(?:\/([0-9a-f]{12}))?$/i)
+    if (!m) throw new Error('Use an address like 192.168.1.20, 192.168.1.20:47820 or an invite code')
     const ip = m[1]
     const port = m[2] ? Number(m[2]) : PREFERRED_HTTP_PORT
     if (!isLocalNetwork(ip)) throw new Error('Only local network (LAN or Tailscale) addresses are allowed.')
@@ -781,7 +819,16 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (f.id === selfId) throw new Error('That is this laptop.')
     if (links[f.id]) throw new Error(`You already have a connection with ${links[f.id].name}.`)
     sawPeer({ id: f.id, name: String(f.name ?? 'Orca'), host: String(f.host ?? ''), ip, port: Number(f.port) || port, v: Number(f.v) || 0 })
-    return connectTo(f.id)
+    return connectTo(f.id, m[3]?.toLowerCase())
+  })
+  orca.panels.handle('invite.create', async () => {
+    if (!node.port || !lanAddresses().length) throw new Error('Connect to a network first.')
+    invite = { token: randomBytes(6).toString('hex'), until: Date.now() + INVITE_MS, misses: 0 }
+    return changed()
+  })
+  orca.panels.handle('invite.cancel', async () => {
+    invite = null
+    return changed()
   })
   orca.panels.handle('link.accept', async ({ peerId }) => accept(peerId))
   orca.panels.handle('link.decline', async ({ peerId }) => dropLink(peerId))
@@ -832,13 +879,16 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
-  orca.panels.handle('chat.send', async ({ peerId, text, language, replyTo }) => {
+  orca.panels.handle('chat.send', async ({ peerId, text, language, replyTo }) => (await sendChat(peerId, text, language, replyTo)).chat)
+
+  /** The panel's send and the agents' knock_message share this path. */
+  async function sendChat(peerId: string, text: unknown, language?: unknown, replyTo?: unknown) {
     const l = links[peerId]
     if (!l || l.state !== 'connected') throw new Error('Not connected to that Orca.')
     const lang = typeof language === 'string' ? language.replace(/[^\w+#.-]/g, '').slice(0, 20) : ''
     // Code keeps its indentation; plain messages are trimmed.
     const clean = (lang ? String(text).replace(/^\s*\n/, '').trimEnd() : String(text).trim()).slice(0, MAX_TEXT)
-    if (!clean.trim()) return readChat(peerId)
+    if (!clean.trim()) return { chat: await readChat(peerId), how: null }
     const message: ChatMessage = { id: randomUUID(), from: 'me', text: clean, at: Date.now() }
     if (lang) message.code = { language: lang }
     if (replyTo) {
@@ -852,8 +902,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       { chatId: message.id }
     )
     message.status = how === 'queued' ? 'queued' : 'sent'
-    return appendChat(peerId, message)
-  })
+    return { chat: await appendChat(peerId, message), how }
+  }
 
   orca.panels.handle('chat.edit', async ({ peerId, id, text }) => {
     const l = links[peerId]
