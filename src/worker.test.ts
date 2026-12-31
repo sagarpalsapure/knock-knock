@@ -134,3 +134,32 @@ test('both pressing Knock at once ends connected with one shared key', async () 
     await b.deactivate()
   }
 })
+
+test('connected colleagues stay online when the network drops broadcasts', async () => {
+  // No beacons on either side: they can only meet through an invite address, and only the
+  // signed keepalive keeps them online once the connection's own proof is older than PEER_TTL_MS.
+  process.env.KNOCK_NO_BEACONS = '1'
+  const a = await mountWorker(main, { host: mockHost({ settings: { displayName: 'Carol' } }) })
+  const b = await mountWorker(main, { host: mockHost({ settings: { displayName: 'Dave' } }) })
+  try {
+    const sa = await until('A', async () => { const s = (await a.request('state.get')) as LanState; return s.me.port ? s : null })
+    const sb = await until('B', async () => { const s = (await b.request('state.get')) as LanState; return s.me.port ? s : null })
+    await sleep(1000)
+    assert.ok(!((await a.request('state.get')) as LanState).peers.some((p) => p.id === sb.me.id), 'no discovery without beacons')
+
+    const code = ((await b.request('invite.create')) as LanState).me.invite!.code
+    await a.request('peer.connectAddress', { address: `127.0.0.1:${sb.me.port}/${code.split('/')[1]}` })
+    const online = async (w: typeof a, id: string) => ((await w.request('state.get')) as LanState).links.find((l) => l.peerId === id && l.state === 'connected')?.online
+    await until('A sees B online', () => online(a, sb.me.id))
+    await until('B sees A online', () => online(b, sa.me.id))
+
+    // Well past PEER_TTL_MS (10 s): without the keepalive both would have gone offline by now.
+    await sleep(14000)
+    assert.ok(await online(a, sb.me.id), 'A still sees B online')
+    assert.ok(await online(b, sa.me.id), 'B still sees A online')
+  } finally {
+    delete process.env.KNOCK_NO_BEACONS
+    await a.deactivate()
+    await b.deactivate()
+  }
+})

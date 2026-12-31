@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "knock-knock",
   "name": "Knock Knock",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Knock on a nearby laptop and start chatting, then let your Claude sessions hand tasks, diffs and context to your colleague's. One Slack-style inbox for people and channels, read ticks, reactions and replies, a shared task board with due dates, reminders, \"ask the team\", review requests, quiet hours, and a heads-up when you both edit the same file. Works over Tailscale from home. Your colleague approves every handoff before it reaches their agent. Nothing leaves your local network or tailnet.",
   "license": "MIT",
   "author": {
